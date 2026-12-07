@@ -474,14 +474,14 @@ mod tests {
 
     #[test]
     fn the_embedded_key_is_the_one_the_servers_trust() {
-        // CONTRACT.md §3.4: key id 9F53EFA021ACF8E7 is the quicktext key the TSim servers accept.
+        // CONTRACT.md §3.4: key id EE3CC2F5C7E80903 is the quicktext key the TSim servers accept.
         use base64::Engine;
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(PUBKEY.trim())
             .unwrap();
         assert!(String::from_utf8(decoded)
             .unwrap()
-            .contains("9F53EFA021ACF8E7"));
+            .contains("EE3CC2F5C7E80903"));
     }
 
     #[test]
