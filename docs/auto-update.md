@@ -1,6 +1,6 @@
 # 自动更新与发布
 
-2026-11-19 起，更新源从 GitHub Releases 改为 TSim 的两台服务器。安装包在本机打包签名后上传，不再经过 GitHub Actions。三方契约见 `client-updates/CONTRACT.md`（服务端为 TSim_CS，客户端部分在 §6）。
+2026-11-19 起，Quicktext 的常规发布在本机签名打包后上传到 TSim 测试服。GitHub Actions 保留旧客户端的手动过渡流程。三方契约见 `client-updates/CONTRACT.md`（服务端为 TSim_CS，客户端部分在 §6）。
 
 ## 客户端（`src-tauri/src/autoupdate.rs`、`src-tauri/src/update.rs`）
 
@@ -22,19 +22,20 @@
 
 先在 `release-notes/<版本>.txt` 写好给用户看的更新说明（纯文本，1–4000 字），或者用 `--notes` / `--notes-file` 传入。版本号仍用 `node scripts/version.mjs bump …` 修改。服务端只接受比当前已有版本更高的版本号。
 
-| 平台 | 命令 | 产物 |
+| 平台 | 命令 | 首次下载与更新包 |
 |---|---|---|
-| macOS（Apple silicon） | `scripts/publish-tsim.sh [--server test|`pwsh -File scripts/publish-tsim.ps1 [-Server test|prod|both] -DependencySourcesZip <…Source-deps.zip> [-Publish] [-SkipBuild] [-DryRun]|both] [--publish] [--skip-build] [--dry-run]`（默认 test）\|prod\|both [--publish] [--skip-build]` | `Quicktext_<v>_aarch64.app.tar.gz`（更新包）+ `.dmg`（安装包） |
-| Windows x64 | `pwsh -File scripts/publish-tsim.ps1 [-Server test|prod|both] -DependencySourcesZip <…Source-deps.zip> [-Publish] [-SkipBuild] [-DryRun]\|`scripts/publish-tsim.sh [--server test|prod|both] [--publish] [--skip-build] [--dry-run]`（默认 test）\|both -DependencySourcesZip <…Source-deps.zip> [-Publish] [-SkipBuild] [-CertificateThumbprint …]` | `Quicktext_<v>_x64_zh-CN.msi`（既是安装包也是更新包） |
+| macOS（Apple Silicon） | `scripts/publish-tsim.sh --server test --publish` | `Quicktext_<v>_aarch64.app.tar.gz` |
+| Windows x64 | `pwsh -File scripts/publish-tsim.ps1 -Server test -DependencySourcesZip <Source-deps.zip> -Publish` | `Quicktext_<v>_x64_zh-CN.msi` |
+
+Quicktext 只在 TSim 测试服发布和上架。使用 `--dry-run` 或 `-DryRun` 可先构建、签名并验签。
 
 - 脚本依次执行：检查版本和说明 → 构建 → 系统签名 → 用 `tauri signer sign --app-version` 签更新包，并用 `src-tauri/update-keys/current.pub` 验签 → multipart 上传到 `POST {服务器}/client-updates/v1/publish`。不带 `--publish` / `-Publish` 时上传为草稿，到管理页「客户端发布」里发布。
-- `--skip-build` / `-SkipBuild` 复用已构建的 .app 或 MSI，只重新打包、签名、上传。某台服务器上传失败时，用它加 `--server <那一台>` 重传。
+- `--skip-build` / `-SkipBuild` 复用已构建的 .app 或 MSI，只重新打包、签名、上传，也用于上传失败后重传测试服。
 - Windows 构建走 `scripts/build-windows.ps1`，和其他可分发构建一样，必须带第三方声明和依赖源码包（`-DependencySourcesZip`），缺了直接失败。macOS 沿用原 CI 的做法：跳过这道只针对 Windows 的检查，因为 macOS 的声明和源码包流程还没有。
-- 建议先传 `test`，装机验证后再传 ``scripts/publish-tsim.sh [--server test|`pwsh -File scripts/publish-tsim.ps1 [-Server test|prod|both] -DependencySourcesZip <…Source-deps.zip> [-Publish] [-SkipBuild] [-DryRun]|both] [--publish] [--skip-build] [--dry-run]`（默认 test）`。两台的版本相同时，客户端使用生产服的包。
 
 ## 密钥（只放在打包机上，不进仓库，也不上传 TSim）
 
-- 发布密钥：环境变量 `TSIM_PUBLISH_KEY_PROD` / `TSIM_PUBLISH_KEY_TEST`，在 TSim 管理页生成。脚本通过请求头 `X-Client-Publish-Key` 发送，不会打印出来。
+- 发布密钥：环境变量 `TSIM_PUBLISH_KEY_TEST`，在 TSim 管理页生成。脚本通过请求头 `X-Client-Publish-Key` 发送，不会打印出来。
 - 更新签名私钥：`TAURI_SIGNING_PRIVATE_KEY`（内容）或 `TAURI_SIGNING_PRIVATE_KEY_PATH`（文件，默认 `~/.config/quicktext-signing/updater.key`），密码放在 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。对应的公钥是 `src-tauri/update-keys/current.pub`，也写在 `tauri.conf.json` 的 `plugins.updater.pubkey` 中，两处必须一致；TSim 服务端也内置了这把公钥（key id `9F53EFA021ACF8E7`）。私钥丢失后，已安装的客户端将无法再更新。
 - macOS 系统签名：固定的自签名身份（`QUICKTEXT_SIGNING_IDENTITY`，默认 `Quicktext Local Signing`，见 `scripts/setup-macos-signing.sh`）。没有找到这个身份时脚本直接失败，不会退回 ad-hoc 签名。macOS 按证书记住用户授予的权限，所以每次发布都要用同一张证书。要和以前 CI 发布的版本衔接，就在打包机上导入 CI 用的那张证书（secret `MAC_DEV_CERTIFICATE`），并把 `QUICKTEXT_SIGNING_IDENTITY` 设成 `MAC_DEV_SIGNING_IDENTITY`。换了证书，用户更新后需要重新授权一次。
 - Windows 代码签名证书是可选的（`-CertificateThumbprint`）。不签名时，SmartScreen 会在首次安装时警告。

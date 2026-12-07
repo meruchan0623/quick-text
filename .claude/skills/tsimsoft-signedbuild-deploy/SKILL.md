@@ -1,6 +1,6 @@
 ---
 name: tsimsoft-signedbuild-deploy
-description: 在 macOS（Apple Silicon）或 Windows（x64）上把 Quicktext（quicker-text）做 Tauri/Rust 签名打包，发布到 TSim 客服系统更新源（默认测试服 test-csapi.tsim.tech，生产服 csapi.tsim.tech），上架到客服系统下载页（测试服 https://test-agent.tsim.tech/downloads，生产服 https://csagent.tsim.tech/downloads），并读回核对下载链接。用于“打包签名版”“发版到测试服/生产服”“上传 Quicktext 更新包”“发 Mac / Windows 包”“TSim 软件发布”“给我下载链接”“传到下载页 / test-agent.tsim.tech/downloads”。
+description: 在 macOS（Apple Silicon）或 Windows（x64）签名打包 Quicktext，发布到 TSim 测试服并核对测试服下载页（https://test-agent.tsim.tech/downloads）。
 ---
 
 # TSim Quicktext 签名打包与发布
@@ -13,12 +13,11 @@ description: 在 macOS（Apple Silicon）或 Windows（x64）上把 Quicktext（
 
 ## 下载页上架
 
-“传到 https://test-agent.tsim.tech/downloads” 就是 `publish --server test`（生产服下载页 https://csagent.tsim.tech/downloads
-对应 `--server prod`）。下载页没有单独的上传入口：它读 `GET <server>/client-updates/v1/quicktext/downloads`，
+Quicktext 只发布到测试服。测试服下载页读取 `GET https://test-csapi.tsim.tech/client-updates/v1/quicktext/downloads`，
 **只展示已发布（published）的版本**，所以：
 
 - 默认的 `publish`（直接发布）完成后就会出现在下载页；`--draft` 不会，要到管理页「客户端发布」点发布。
-- Windows 下载的是 MSI（既是安装包也是更新包）；Mac 下载的是 dmg，`.app.tar.gz` 只给自动更新用。
+- Windows 下载的是 MSI（既是安装包也是更新包）；Mac 下载的是签名后的 `.app.tar.gz`，解压后将 app 拖入「应用程序」。
 - 上架成功以 `verify` 为准：下载页数据里的版本等于本次版本，且匿名下载的 sha256 与登记一致；最后把下载页地址和文件直链交给用户。
 - 同一服务器同平台只保留最新已发布版本，旧版本会被撤下，下载页随之切换。
 
@@ -27,13 +26,13 @@ description: 在 macOS（Apple Silicon）或 Windows（x64）上把 Quicktext（
 在仓库内任意目录运行（或加 `--repo <仓库根目录>`）。`<skill>` 指本 skill 目录，仓库内为 `.claude/skills/tsimsoft-signedbuild-deploy`。
 
 ```
-node <skill>/scripts/signed-build.mjs check   [--server test|prod|both]
-node <skill>/scripts/signed-build.mjs dry-run [--server ...] [--deps <Source-deps.zip>]
-node <skill>/scripts/signed-build.mjs publish [--server ...] [--draft] [--skip-build] [--deps <Source-deps.zip>]
-node <skill>/scripts/signed-build.mjs verify  [--server ...] [--version X.Y.Z]
+node <skill>/scripts/signed-build.mjs check   [--server test]
+node <skill>/scripts/signed-build.mjs dry-run [--server test] [--deps <Source-deps.zip>]
+node <skill>/scripts/signed-build.mjs publish [--server test] [--draft] [--skip-build] [--deps <Source-deps.zip>]
+node <skill>/scripts/signed-build.mjs verify  [--server test] [--version X.Y.Z]
 ```
 
-- `--server` 默认 `test`（客服系统测试服）；`both` 先测试服后生产服。
+- `--server` 默认 `test`，发布工具只接受该值。
 - `publish` 默认直接发布（平台脚本 `--publish` / `-Publish`），完成后自动 `verify`；`--draft` 只建草稿，要到管理页「客户端发布」手动发布。
 - `--skip-build` 只用于上传失败后重传上次产物，不重新构建。
 - Windows 构建必须带依赖源码包（GPL 门槛）：不给 `--deps` 时用 `target/tsim-publish/<版本>/deps/` 里已有的，没有就先跑
@@ -46,8 +45,7 @@ node <skill>/scripts/signed-build.mjs verify  [--server ...] [--version X.Y.Z]
 2. **版本**：服务器已在服务同一版本或更高版本时，先用 `scripts/version.mjs` 升版本（各清单一致），并写
    `release-notes/<版本>.txt`（客服看得懂的中文，逐条写可见变化和操作提醒，1–4000 字），一起提交。
 3. **dry-run**：必须看到 `packaged and verified` 和 `dry run: nothing uploaded`。
-4. **publish**：测试服可直接执行。**生产服（`--server prod` 或 `both`）必须先得到用户在对话里的明确同意**：
-   发布即推送给所有装了客户端的人，且会撤下更低版本。
+4. **publish**：发布到测试服；同平台较低的已发布版本会被撤下。
 5. **verify**：确认 `latest.json` 版本、下载页数据、匿名下载 sha256 一致，把下载页和文件直链交给用户。
 
 ## 汇报
@@ -62,7 +60,7 @@ node <skill>/scripts/signed-build.mjs verify  [--server ...] [--version X.Y.Z]
 
 - 密钥只在仓库外：Mac `~/.quicktext-release.env`（`KEY=value` 行），Windows `%USERPROFILE%\.quicktext-release.env.ps1`
   （`$env:KEY = '...'` 行），可用 `QT_RELEASE_ENV` 改路径。平台脚本启动时自动加载。内容：
-  - `TSIM_PUBLISH_KEY_TEST` / `TSIM_PUBLISH_KEY_PROD`：只在对应服务器有效，在管理页「客户端发布」生成（和 VBK 用的是同一台服务器）。
+  - `TSIM_PUBLISH_KEY_TEST`：只在测试服有效，在管理页「客户端发布」生成。
   - `TAURI_SIGNING_PRIVATE_KEY[_PATH]`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：Quicktext 自己的更新私钥，默认
     `~/.config/quicktext-signing/updater.key`。**不要用 VBK 的私钥**，必须与 `src-tauri/update-keys/current.pub` 配对。
   - Windows 可选 `QT_WIN_CERT_THUMBPRINT`（代码签名证书指纹，等同 `-CertificateThumbprint`）；Mac 可选
@@ -81,7 +79,7 @@ node <skill>/scripts/signed-build.mjs verify  [--server ...] [--version X.Y.Z]
 | 上传 401 `发布密钥无效` | 发布密钥错或不属于这台服务器 |
 | 上传 422 `签名公钥 ... 不在受信列表中` | 服务端没配置该 key id，见上文 |
 | 上传 409 `version_not_newer` | 服务器已有该版本或更高版本 |
-| 网络中断导致上传失败 | `publish --skip-build --server <失败那台>` 重传 |
+| 网络中断导致上传失败 | `publish --skip-build --server test` 重传 |
 | `incorrect updater private key password` | 私钥有密码：在 env 文件里用 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 从密码文件读取（本机 `~/.tauri/quicktext-update.password`），构建已完成时用 `--skip-build` 重试 |
 | 构建前 Rust 测试偶发 `DirectoryNotEmpty` | Windows 临时目录被占用，单独重跑该测试确认通过后重新 publish |
 | Windows 依赖源码包生成失败 | 检查网络与 cargo/npm；也可先手动生成后用 `--deps` 指定 |

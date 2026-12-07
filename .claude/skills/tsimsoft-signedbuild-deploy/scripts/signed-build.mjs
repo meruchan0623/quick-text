@@ -7,7 +7,7 @@
 // 本脚本负责：识别平台、发版前检查（不输出任何密钥值）、Windows 依赖源码包准备、调用平台脚本、发布后读回核对。
 //
 // 用法（在仓库任意目录运行，或用 --repo 指定仓库根目录）：
-//   node signed-build.mjs check   [--server test|prod|both]
+//   node signed-build.mjs check   [--server test]
 //   node signed-build.mjs dry-run [--server ...] [--deps <Source-deps.zip>]
 //   node signed-build.mjs publish [--server ...] [--draft] [--skip-build] [--deps <Source-deps.zip>]
 //   node signed-build.mjs verify  [--server ...] [--version X.Y.Z]
@@ -20,7 +20,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const SERVERS = { prod: 'https://csapi.tsim.tech', test: 'https://test-csapi.tsim.tech' };
+const SERVERS = { test: 'https://test-csapi.tsim.tech' };
 const PRODUCT = 'quicktext';
 const CHANNEL = 'stable';
 
@@ -44,11 +44,11 @@ for (let i = 1; i < argv.length; i++) {
   else die(`未知参数 ${a}`);
 }
 if (!['check', 'dry-run', 'publish', 'verify'].includes(command ?? '')) {
-  console.log('用法：node signed-build.mjs <check|dry-run|publish|verify> [--server test|prod|both] [--draft] [--skip-build] [--deps zip] [--version X.Y.Z] [--repo 路径]');
+  console.log('用法：node signed-build.mjs <check|dry-run|publish|verify> [--server test] [--draft] [--skip-build] [--deps zip] [--version X.Y.Z] [--repo 路径]');
   process.exit(command ? 2 : 0);
 }
-if (!['test', 'prod', 'both'].includes(opt.server)) die('--server 只能是 test、prod 或 both');
-const serverNames = opt.server === 'both' ? ['test', 'prod'] : [opt.server];
+if (opt.server !== 'test') die('Quicktext 发布仅支持 --server test');
+const serverNames = [opt.server];
 
 // ---------- 工具 ----------
 function die(msg) { console.error(`错误：${msg}`); process.exit(1); }
@@ -107,7 +107,7 @@ const DEFAULT_KEY = isMac ? join(homedir(), '.config', 'quicktext-signing', 'upd
 
 function checkSecrets() {
   existsSync(ENV_FILE) ? ok(`密钥文件 ${ENV_FILE}`) : warn(`没有密钥文件 ${ENV_FILE}：只能靠当前进程环境变量`);
-  const publishVars = serverNames.map((s) => (s === 'prod' ? 'TSIM_PUBLISH_KEY_PROD' : 'TSIM_PUBLISH_KEY_TEST'));
+  const publishVars = ['TSIM_PUBLISH_KEY_TEST'];
   let lines;
   if (isMac) {
     const script = `
@@ -296,7 +296,7 @@ async function verify() {
     if (sha === entry.installer.sha256 && size === entry.installer.size) ok(`匿名下载 sha256 一致：${sha}`);
     else { fail(`下载内容与登记不一致（sha256 ${sha}，大小 ${size}）`); allOk = false; }
 
-    const page = s === 'prod' ? 'https://csagent.tsim.tech/downloads' : 'https://test-agent.tsim.tech/downloads';
+    const page = 'https://test-agent.tsim.tech/downloads';
     console.log(`\n  下载页：${page}\n  文件直链：${entry.installer.url}`);
   }
   return allOk;

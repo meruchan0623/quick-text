@@ -13,20 +13,20 @@
 #   4. multipart upload to POST <server>/client-updates/v1/publish (draft, or published with -Publish)
 #
 # Usage:
-#   pwsh -NoProfile -File scripts/publish-tsim.ps1 [-Server test|prod|both] `
+#   pwsh -NoProfile -File scripts/publish-tsim.ps1 [-Server test] `
 #        -DependencySourcesZip <dir>\Quicktext-<version>-Source-deps.zip [-Publish] [-SkipBuild] [-DryRun] `
 #        [-Notes <text> | -NotesFile <file>] [-CertificateThumbprint <thumbprint>]
-#   -Server   default test (the customer-service test server); both = test first, then prod
+#   -Server   test only
 #   -DryRun   build, sign and verify only; nothing is uploaded and no publish key is needed
 #
 # Environment (never committed, never printed). Dot-sourced first from $env:QT_RELEASE_ENV, default
 # %USERPROFILE%\.quicktext-release.env.ps1, when that file exists ($env:NAME = '...' lines):
-#   TSIM_PUBLISH_KEY_PROD / TSIM_PUBLISH_KEY_TEST   publish keys of the servers uploaded to
+#   TSIM_PUBLISH_KEY_TEST   publish keys of the servers uploaded to
 #   TAURI_SIGNING_PRIVATE_KEY (content) or TAURI_SIGNING_PRIVATE_KEY_PATH (file; default
 #     %USERPROFILE%\.config\quicktext-signing\updater.key when it exists), TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 # Distribute the Source.zip / Source-deps.zip of this version alongside (docs/release-checklist.md).
 param(
-    [ValidateSet('prod', 'test', 'both')][string]$Server = 'test',
+    [ValidateSet('test')][string]$Server = 'test',
     [switch]$Publish,
     [switch]$DryRun,
     [switch]$SkipBuild,
@@ -38,8 +38,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $product = 'quicktext'
-$bases = @{ prod = 'https://csapi.tsim.tech'; test = 'https://test-csapi.tsim.tech' }
-$servers = if ($Server -eq 'both') { @('test', 'prod') } else { @($Server) }
+$base = 'https://test-csapi.tsim.tech'
 $releaseEnv = if ($env:QT_RELEASE_ENV) { $env:QT_RELEASE_ENV } else { Join-Path $HOME '.quicktext-release.env.ps1' }
 if (Test-Path -LiteralPath $releaseEnv -PathType Leaf) { . $releaseEnv }
 if (-not $CertificateThumbprint -and $env:QT_WIN_CERT_THUMBPRINT) { $CertificateThumbprint = $env:QT_WIN_CERT_THUMBPRINT }
@@ -58,9 +57,7 @@ try {
     $Notes = $Notes.Trim()
     $length = [Globalization.StringInfo]::new($Notes).LengthInTextElements
     if ($length -lt 1 -or $length -gt 4000) { throw "update notes must be 1-4000 characters (got $length)" }
-    if (-not $DryRun) { foreach ($s in $servers) {
-        if (-not [Environment]::GetEnvironmentVariable("TSIM_PUBLISH_KEY_$($s.ToUpper())")) { throw "TSIM_PUBLISH_KEY_$($s.ToUpper()) is not set" }
-    } }
+    if (-not $DryRun -and -not $env:TSIM_PUBLISH_KEY_TEST) { throw 'TSIM_PUBLISH_KEY_TEST is not set' }
     if (-not $env:TAURI_SIGNING_PRIVATE_KEY -and -not $env:TAURI_SIGNING_PRIVATE_KEY_PATH) {
         $defaultKey = Join-Path $HOME '.config\quicktext-signing\updater.key'
         if (-not (Test-Path -LiteralPath $defaultKey -PathType Leaf)) {
@@ -105,34 +102,23 @@ try {
     if ($DryRun) { Write-Host 'dry run: nothing uploaded'; return }
 
     # 4. Upload.
-    $failed = @()
-    foreach ($s in $servers) {
-        $form = @{
-            product      = $product
-            platform     = 'windows'
-            version      = $version
-            notes        = $Notes
-            signature    = $signature
-            updater_file = Get-Item -LiteralPath $msi
-        }
-        if ($Publish) { $form.publish = 'true' }
-        $headers = @{ 'X-Client-Publish-Key' = [Environment]::GetEnvironmentVariable("TSIM_PUBLISH_KEY_$($s.ToUpper())") }
-        Write-Host "uploading $version to $s ($($bases[$s]))..."
-        try {
-            $response = Invoke-WebRequest -Method Post -Uri "$($bases[$s])/client-updates/v1/publish" -Headers $headers `
-                -Form $form -SkipHttpErrorCheck -TimeoutSec 600
-            if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) {
-                Write-Host "${s}: HTTP $($response.StatusCode) $($response.Content)"
-            } else {
-                Write-Warning "${s}: upload FAILED (HTTP $($response.StatusCode)) $($response.Content)"
-                $failed += $s
-            }
-        } catch {
-            Write-Warning "${s}: upload FAILED ($($_.Exception.Message))"
-            $failed += $s
-        }
+    $form = @{
+        product      = $product
+        platform     = 'windows'
+        version      = $version
+        notes        = $Notes
+        signature    = $signature
+        updater_file = Get-Item -LiteralPath $msi
     }
-    if ($failed.Count -gt 0) { throw "not every upload succeeded ($($failed -join ', ')); rerun with -SkipBuild -Server <the failed one>" }
+    if ($Publish) { $form.publish = 'true' }
+    $headers = @{ 'X-Client-Publish-Key' = $env:TSIM_PUBLISH_KEY_TEST }
+    Write-Host "uploading $version to test ($base)..."
+    $response = Invoke-WebRequest -Method Post -Uri "$base/client-updates/v1/publish" -Headers $headers `
+        -Form $form -SkipHttpErrorCheck -TimeoutSec 600
+    if ($response.StatusCode -lt 200 -or $response.StatusCode -ge 300) {
+        throw "test: upload FAILED (HTTP $($response.StatusCode)) $($response.Content)"
+    }
+    Write-Host "test: HTTP $($response.StatusCode) $($response.Content)"
     Write-Host ("done: $version " + $(if ($Publish) { 'published' } else { 'uploaded as draft (publish it in the admin page)' }))
 } finally {
     Pop-Location
