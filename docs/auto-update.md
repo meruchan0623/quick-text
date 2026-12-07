@@ -36,6 +36,6 @@ Quicktext 只在 TSim 测试服发布和上架。使用 `--dry-run` 或 `-DryRun
 ## 密钥（只放在打包机上，不进仓库，也不上传 TSim）
 
 - 发布密钥：环境变量 `TSIM_PUBLISH_KEY_TEST`，在 TSim 管理页生成。脚本通过请求头 `X-Client-Publish-Key` 发送，不会打印出来。
-- 更新签名私钥：`TAURI_SIGNING_PRIVATE_KEY`（内容）或 `TAURI_SIGNING_PRIVATE_KEY_PATH`（文件，默认 `~/.config/quicktext-signing/updater.key`），密码放在 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。对应的公钥是 `src-tauri/update-keys/current.pub`，也写在 `tauri.conf.json` 的 `plugins.updater.pubkey` 中，两处必须一致；TSim 服务端也内置了这把公钥（key id `EE3CC2F5C7E80903`）。私钥丢失后，已安装的客户端将无法再更新。
+- 更新签名私钥：`TAURI_SIGNING_PRIVATE_KEY`（内容）或 `TAURI_SIGNING_PRIVATE_KEY_PATH`（文件，默认 `~/.config/quicktext-signing/updater.key`），密码放在 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。对应的公钥是 `src-tauri/update-keys/current.pub`，也写在 `tauri.conf.json` 的 `plugins.updater.pubkey` 中，两处必须一致；TSim 服务端需在 `CLIENT_UPDATES_PUBKEYS_QUICKTEXT` 中配置这把公钥（key id `EE3CC2F5C7E80903`；服务端代码内置的仍是旧公钥）。私钥丢失后，已安装的客户端将无法再更新。
 - macOS 系统签名：固定的自签名身份（`QUICKTEXT_SIGNING_IDENTITY`，默认 `Quicktext Local Signing`，见 `scripts/setup-macos-signing.sh`）。没有找到这个身份时脚本直接失败，不会退回 ad-hoc 签名。macOS 按证书记住用户授予的权限，所以每次发布都要用同一张证书。要和以前 CI 发布的版本衔接，就在打包机上导入 CI 用的那张证书（secret `MAC_DEV_CERTIFICATE`），并把 `QUICKTEXT_SIGNING_IDENTITY` 设成 `MAC_DEV_SIGNING_IDENTITY`。换了证书，用户更新后需要重新授权一次。
 - Windows 代码签名证书是可选的（`-CertificateThumbprint`）。不签名时，SmartScreen 会在首次安装时警告。
