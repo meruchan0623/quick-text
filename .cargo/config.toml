@@ -1,0 +1,5 @@
+# Statically link the MSVC C/C++ runtime (CRT) on Windows x64 so quicktext.exe
+# (including vendor/espanso-win32 C++ sources compiled via cc) does not require
+# VC++ 2015-2022 Redistributable (MSVCP140.dll / VCRUNTIME140*.dll) on target machines.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
