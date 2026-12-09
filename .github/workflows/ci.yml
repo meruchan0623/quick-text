@@ -256,6 +256,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # build-windows.ps1 runs `cargo test --workspace` before `tauri build` fills dist/, and
+      # tauri::generate_context! needs build.frontendDist (../dist) to exist.
+      - shell: bash
+        run: mkdir -p dist
 
       - name: Dependency sources (GPL corresponding source, required by the bundle gate)
         shell: pwsh
