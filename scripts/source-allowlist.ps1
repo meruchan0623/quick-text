@@ -53,7 +53,9 @@ $SourceFiles = @(
     'crates/platform/build.rs',
     'src-tauri/Cargo.toml',
     'src-tauri/build.rs',
-    'src-tauri/tauri.conf.json'
+    'src-tauri/tauri.conf.json',
+    'src-tauri/update-keys/current.pub',
+    'src-tauri/wix/main.wxs'
 )
 
 # Directories are traversed recursively; only files with an extension in $SourceExtensions
