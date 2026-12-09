@@ -1,0 +1,464 @@
+# CI for Quicktext (GitHub Actions, triggered on push to main).
+#
+# Release jobs (push to main only, after every check job except bench has passed):
+#   release-meta     version; skips everything when GitHub release v<version> already has both installers
+#   release-windows  per-user x64 MSI through the same gated path as scripts/publish-tsim.ps1
+#                    (package-dependency-sources.ps1 + build-windows.ps1), plus the dependency-sources zip
+#   release-macos    Apple silicon dmg, re-signed with the fixed self-signed identity
+#                    (MAC_DEV_CERTIFICATE / _PASSWORD / MAC_DEV_SIGNING_IDENTITY); the build FAILS unless the
+#                    designated requirement pins MAC_LEAF_SHA1, the certificate of "Quicktext Local Signing"
+#                    that the installed 0.5.x apps are signed with, so macOS keeps their granted permissions
+#   release-publish  attaches both to GitHub release v<version> and marks it Latest (the download page links
+#                    to releases/latest)
+# Both builds use the stable update channel (the TSim servers) and the public key in tauri.conf.json, so
+# copies installed from GitHub update from the TSim servers like every other build. The updater-* releases
+# are never touched: the update feeds of installed clients do not change. An update signature (.sig) is
+# attached only when TAURI_SIGNING_PRIVATE_KEY verifies against src-tauri/update-keys/current.pub.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  rust-windows:
+    name: rust-windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Create placeholder frontend dist
+        shell: bash
+        run: mkdir -p dist
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Source allowlist covers all crates (B-51)
+        run: pwsh -NoProfile -File scripts/check-source-allowlist.ps1
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unwrap_used -A clippy::expect_used
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Test (mock + fault-injection)
+        run: cargo test --workspace --locked --features mock,fault-injection
+
+  rust-portable:
+    name: rust-portable
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test quicker-domain
+        run: cargo test -p quicker-domain --locked
+
+  macos-check:
+    name: macos-check
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Create placeholder frontend dist
+        run: mkdir -p dist
+
+      - name: Check workspace
+        run: cargo check --workspace --locked
+
+  deps:
+    name: deps
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo deny (bans, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+          arguments: --locked
+
+  frontend:
+    name: frontend
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Versions agree (SemVer)
+        run: npm run version:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Format
+        run: npm run format
+
+      - name: Test
+        run: npm run test
+
+      - name: Bundle has no mock backend (FE-18)
+        run: npm run check:bundle
+
+      - name: Embedded-frontend check self-test (FE-18)
+        run: pwsh -NoProfile -File scripts/check-embedded-frontend.ps1 -SelfTest
+
+  notices:
+    name: notices
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Every distributed dependency has a license text (S-28)
+        run: pwsh -NoProfile -File scripts/generate-third-party-licenses.ps1 -CheckOnly
+
+  bench:
+    name: bench
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Budget check self-test (B-53)
+        run: pwsh -NoProfile -File scripts/check-bench-budget.ps1 -SelfTest
+
+      - name: Clear earlier matching results
+        run: |
+          $results = 'target/criterion/match_1000_rules'
+          if (Test-Path -LiteralPath $results) { Remove-Item -LiteralPath $results -Recurse -Force -ErrorAction Stop }
+          "BENCH_STARTED=$([DateTime]::UtcNow.ToString('o'))" >> $env:GITHUB_ENV
+
+      - name: Matching benchmark (1000 rules)
+        run: cargo bench -p quicker-domain --locked --bench matching
+
+      - name: Within 120% of the matching budget (B-53)
+        run: pwsh -NoProfile -File scripts/check-bench-budget.ps1 -NotBefore $env:BENCH_STARTED
+
+      - name: Upload criterion results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/criterion
+          if-no-files-found: warn
+          retention-days: 90
+
+
+  release-meta:
+    name: release-meta
+    needs: [rust-windows, rust-portable, macos-check, deps, frontend, notices]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.m.outputs.version }}
+      build: ${{ steps.m.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: src-tauri
+      - id: m
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          echo "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+            || { echo "::error::version must be x.y.z, got $version"; exit 1; }
+          assets="$(gh release view "v$version" --repo "$REPO" --json assets -q '.assets[].name' 2>/dev/null || true)"
+          build=true
+          if printf '%s\n' "$assets" | grep -qx "Quicktext_${version}_x64_zh-CN.msi" \
+            && printf '%s\n' "$assets" | grep -qx "Quicktext_${version}_aarch64.dmg"; then
+            build=false
+            echo "::notice::release v$version already has both installers - nothing to build"
+          fi
+          { echo "version=$version"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  release-windows:
+    name: release-windows
+    needs: release-meta
+    if: needs.release-meta.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.release-meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Dependency sources (GPL corresponding source, required by the bundle gate)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'deps'
+          & pwsh -NoProfile -File scripts/package-dependency-sources.ps1 -OutputDirectory $dir
+          if ($LASTEXITCODE -ne 0) { throw 'package-dependency-sources failed' }
+          $zip = Join-Path $dir "Quicktext-$($env:VERSION)-Source-deps.zip"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "missing $zip" }
+          "DEPS_ZIP=$zip" >> $env:GITHUB_ENV
+
+      - name: Build per-user MSI (stable channel, same gate as publish-tsim.ps1)
+        shell: pwsh
+        env:
+          QT_UPDATE_CHANNEL: stable
+        run: |
+          & pwsh -NoProfile -File scripts/build-windows.ps1 -Bundle msi -DependencySourcesZip $env:DEPS_ZIP
+          if ($LASTEXITCODE -ne 0) { throw 'build-windows failed' }
+
+      - name: Collect assets (+ update signature only if it matches the embedded key)
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          msi="Quicktext_${VERSION}_x64_zh-CN.msi"
+          mkdir -p out
+          cp "target/release/bundle/msi/$msi" "out/$msi"
+          deps="Quicktext-${VERSION}-Source-deps.zip"
+          cp "$(cygpath -u "$DEPS_ZIP")" "out/$deps"
+          (cd out && sha256sum "$msi" "$deps" > SHA256SUMS-windows.txt)
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] \
+            && npx tauri signer sign --app-version "$VERSION" "out/$msi" \
+            && node scripts/update-manifest.mjs --version "$VERSION" --pubkey src-tauri/update-keys/current.pub \
+                 --base-url https://example.invalid/check --out "$RUNNER_TEMP/check.json" "windows-x86_64=out/$msi"; then
+            echo "update signature verified against current.pub"
+          else
+            rm -f "out/$msi.sig"
+            echo "::warning::no update signature attached: TAURI_SIGNING_PRIVATE_KEY is missing or does not match src-tauri/update-keys/current.pub"
+          fi
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: out/*
+          if-no-files-found: error
+          retention-days: 5
+
+  release-macos:
+    name: release-macos
+    needs: release-meta
+    if: needs.release-meta.outputs.build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.release-meta.outputs.version }}
+      # SHA-1 of the "Quicktext Local Signing" certificate (scripts/setup-macos-signing.sh) that signs the
+      # installed 0.5.x apps; a different certificate would make macOS ask for the permissions again.
+      MAC_LEAF_SHA1: 096f449ba8cd3e70687334442c91aada35b0494a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Import signing certificate
+        env:
+          CERT: ${{ secrets.MAC_DEV_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.MAC_DEV_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.MAC_DEV_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT" ] || [ -z "$CERT_PASSWORD" ] || [ -z "$IDENTITY" ]; then
+            echo "::error::MAC_DEV_CERTIFICATE / _PASSWORD / MAC_DEV_SIGNING_IDENTITY not set"; exit 1
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -p codesigning "$keychain" | grep -F "\"$IDENTITY\"" >/dev/null \
+            || { echo "::error::identity $IDENTITY not found in the imported certificate"; exit 1; }
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Build app (stable channel)
+        env:
+          QT_UPDATE_CHANNEL: stable
+        run: |
+          printf '{"version":"%s","build":{"beforeBundleCommand":""},"bundle":{"macOS":{"bundleVersion":"%s"}}}' "$VERSION" "$VERSION" > "$RUNNER_TEMP/release.conf.json"
+          npx tauri build --target aarch64-apple-darwin --bundles app --config "$RUNNER_TEMP/release.conf.json"
+
+      - name: Sign and verify app (pinned certificate)
+        env:
+          IDENTITY: ${{ secrets.MAC_DEV_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          app="target/aarch64-apple-darwin/release/bundle/macos/Quicktext.app"
+          bundle_id=$(node -p "require('./src-tauri/tauri.conf.json').identifier")
+          codesign --force --options runtime --sign "$IDENTITY" --keychain "$KEYCHAIN" --identifier "$bundle_id" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          requirement=$(codesign -d -r- "$app" 2>&1 | grep designated)
+          echo "$requirement"
+          expected="identifier \"$bundle_id\" and certificate leaf = H\"$MAC_LEAF_SHA1\""
+          case "$requirement" in
+            *"$expected"*) ;;
+            *) echo "::error::designated requirement does not pin $MAC_LEAF_SHA1 (MAC_DEV_CERTIFICATE is not the Quicktext Local Signing certificate): $requirement"; exit 1 ;;
+          esac
+          short=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+          [ "$short" = "$VERSION" ] || { echo "::error::CFBundleShortVersionString is $short, expected $VERSION"; exit 1; }
+
+      - name: Package DMG (+ update bundle only if its signature matches the embedded key)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          dir="target/aarch64-apple-darwin/release/bundle/macos"
+          stage="$RUNNER_TEMP/dmg"
+          mkdir -p "$stage" out
+          ditto "$dir/Quicktext.app" "$stage/Quicktext.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Quicktext -srcfolder "$stage" -ov -format UDZO "out/Quicktext_${VERSION}_aarch64.dmg"
+          bundle="$RUNNER_TEMP/Quicktext_${VERSION}_aarch64.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$bundle" -C "$dir" Quicktext.app
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] \
+            && npx tauri signer sign --app-version "$VERSION" "$bundle" \
+            && node scripts/update-manifest.mjs --version "$VERSION" --pubkey src-tauri/update-keys/current.pub \
+                 --base-url https://example.invalid/check --out "$RUNNER_TEMP/check.json" "darwin-aarch64=$bundle"; then
+            mv "$bundle" "$bundle.sig" out/
+            echo "update bundle signature verified against current.pub"
+          else
+            echo "::warning::no update bundle attached: TAURI_SIGNING_PRIVATE_KEY is missing or does not match src-tauri/update-keys/current.pub"
+          fi
+          (cd out && shasum -a 256 Quicktext_*.dmg Quicktext_*.app.tar.gz 2>/dev/null > SHA256SUMS-macos.txt || true)
+          ls -l out
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: out/*
+          if-no-files-found: error
+          retention-days: 5
+
+  release-publish:
+    name: release-publish
+    needs: [release-meta, release-windows, release-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.release-meta.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: files
+          merge-multiple: true
+
+      - name: Attach to GitHub release v${{ needs.release-meta.outputs.version }} (Latest)
+        run: |
+          set -euo pipefail
+          ls -l files
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "$REPO" --clobber files/*
+            gh release edit "$tag" --repo "$REPO" --latest
+          else
+            cat > notes.md <<EOF
+          Quicktext $VERSION (commit ${GITHUB_SHA}).
+
+          - macOS (Apple silicon): Quicktext_${VERSION}_aarch64.dmg. Self-signed: the first launch needs right-click -> Open (or System Settings -> Privacy & Security).
+          - Windows x64: Quicktext_${VERSION}_x64_zh-CN.msi, installs for the current user without administrator rights.
+          - Installed copies update themselves from the TSim update servers.
+          - Quicktext-${VERSION}-Source-deps.zip: source of the third-party dependencies compiled into the binaries (GPL-3.0-or-later).
+          EOF
+            gh release create "$tag" --repo "$REPO" --target "$GITHUB_SHA" --latest \
+              --title "Quicktext $VERSION" --notes-file notes.md files/*
+          fi
+          names="$(gh release view "$tag" --repo "$REPO" --json assets -q '.assets[].name')"
+          printf '%s\n' "$names" | grep -qx "Quicktext_${VERSION}_x64_zh-CN.msi"
+          printf '%s\n' "$names" | grep -qx "Quicktext_${VERSION}_aarch64.dmg"
