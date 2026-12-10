@@ -18,7 +18,27 @@ Quicktext 默认从 GitHub Release 自动更新：推送 main 后 GitHub Actions
 
 ## GitHub Release（默认更新源）
 
-推送 main 后，`ci` 工作流在全部检查通过时构建安装包，发布到 GitHub Release `v<版本>` 并标记为 Latest；同一版本已经发布过就不再构建。每个 Release 附带：
+推送 main 后，`ci` 工作流在全部检查通过时构建安装包，发布到 GitHub Release `v<版本>` 并标记为 Latest；同一版本已经发布过就不再构建。
+
+### 版本号自动升级
+
+不用手动改版本号。全部检查通过后，`release-meta` 运行 `scripts/release-version.mjs`，按上一个 `v<X.Y.Z>` 标签之后的提交信息（Conventional Commits）决定升哪一位：
+
+| 提交 | 升级 |
+|---|---|
+| `feat: …` | 次版本，0.5.3 → 0.6.0 |
+| `fix:` / `perf:` / `refactor:` / `revert:`，或不符合格式的提交信息 | 修订号，0.5.3 → 0.5.4 |
+| `type!: …` 或正文含 `BREAKING CHANGE:` | 主版本；主版本为 0 时只升次版本 |
+| 只有 `docs:` / `ci:` / `chore:` / `test:` / `style:` / `build:` | 不发版 |
+
+升级时，CI 会改写全部版本清单（同 `scripts/version.mjs bump`），并用 `feat` / `fix` / `perf` / `revert` 提交的标题生成 `release-notes/<版本>.txt`（文件已存在就不覆盖）。然后提交 `chore(release): v<版本>`，打标签 `v<版本>`，推回 main，再构建这个提交。这次推送不会再触发一次 CI。推送后本地记得 `git pull`。
+
+- 想自己写更新说明或指定版本：本地运行 `node scripts/version.mjs bump <版本>`，并写好 `release-notes/<版本>.txt` 一起推送。CI 发现版本号已经高于上个标签，就沿用这个版本号。
+- 想手动指定升级幅度：在 Actions 里手动运行 `ci`（Run workflow），把 `bump` 选为 patch / minor / major / none。
+- 连续推送时，几个 run 会排队依次运行，不会互相取消。某个 run 运行时 main 已经有更新的提交，它就跳过发版，交给最新的 run。
+- 发版失败后，用 Re-run 重跑同一个 run，会接着构建已经提交的版本，不会再升一次版本号。
+
+每个 Release 附带：
 
 - 安装包 `Quicktext_<v>_aarch64.dmg`、`Quicktext_<v>_x64_zh-CN.msi`，以及内容完全相同、文件名固定的副本 `Quicktext_aarch64.dmg`、`Quicktext_x64_zh-CN.msi`；
 - 更新包 `Quicktext_<v>_aarch64.app.tar.gz`（macOS）与 MSI 本身（Windows），各带 `.sig`；
@@ -89,7 +109,7 @@ Quicktext 默认从 GitHub Release 自动更新：推送 main 后 GitHub Actions
 
 用 GitHub Release 时不需要这一节（桥接版本除外）。
 
-先在 `release-notes/<版本>.txt` 写好给用户看的更新说明（纯文本，1–4000 字），或者用 `--notes` / `--notes-file` 传入。版本号仍用 `node scripts/version.mjs bump …` 修改。
+先在 `release-notes/<版本>.txt` 写好给用户看的更新说明（纯文本，1–4000 字），或者用 `--notes` / `--notes-file` 传入。版本号用 `node scripts/version.mjs bump …` 修改（走 GitHub Release 时由 CI 自动升级，见上文）。
 
 | 平台 | 命令 | 首次下载与更新包 |
 |---|---|---|

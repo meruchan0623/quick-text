@@ -1,7 +1,13 @@
 # CI for Quicktext (GitHub Actions, triggered on push to main).
 #
 # Release jobs (push to main only, after every check job except bench has passed):
-#   release-meta     version; skips everything when GitHub release v<version> already has both installers
+#   release-meta     version: bumps it from the Conventional Commits since the last v<X.Y.Z> tag
+#                    (scripts/release-version.mjs: feat -> minor, fix/perf/refactor/revert -> patch,
+#                    breaking -> minor while 0.x; docs/ci/chore/test/style/build alone -> no release), commits
+#                    "chore(release): v<version>" with the manifests and release-notes/<version>.txt, tags it and
+#                    pushes both to main (GITHUB_TOKEN pushes start no new run). A version raised by hand is kept.
+#                    Skips everything when GitHub release v<version> already has both installers, and when main
+#                    has moved past this run's commit (the newer run releases).
 #   release-windows  per-user x64 MSI through the same gated path as scripts/publish-update.ps1
 #                    (package-dependency-sources.ps1 + build-windows.ps1), plus the dependency-sources zip
 #   release-macos    Apple silicon dmg, re-signed with the fixed self-signed identity
@@ -29,10 +35,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto follows the commit messages)
+        type: choice
+        options: [auto, patch, minor, major, none]
+        default: auto
 
+# Runs on main queue instead of cancelling each other: a run that already pushed a version bump must
+# finish building that release.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -147,6 +161,9 @@ jobs:
       - name: Versions agree (SemVer)
         run: npm run version:check
 
+      - name: Release version rules
+        run: node --test scripts/release-version.test.mjs
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -224,22 +241,65 @@ jobs:
   release-meta:
     name: release-meta
     needs: [rust-windows, rust-portable, macos-check, deps, frontend, notices]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.m.outputs.version }}
       build: ${{ steps.m.outputs.build }}
+      sha: ${{ steps.v.outputs.sha }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: src-tauri
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Bump version from the commits
+        id: v
+        env:
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          tip="$(git rev-parse origin/main)"
+          # A re-run of a run that already pushed its release commit: build that commit.
+          if [ "$tip" != "$GITHUB_SHA" ] && [ "$(git rev-parse "$tip^")" = "$GITHUB_SHA" ] \
+            && git log -1 --format=%s "$tip" | grep -q '^chore(release): v'; then
+            git checkout --quiet "$tip"
+            tip="$GITHUB_SHA"
+          fi
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::notice::main has moved past $GITHUB_SHA - the newer run releases"
+            { echo "skip=true"; echo "sha=$GITHUB_SHA"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/release-version.mjs --bump "$BUMP" --apply | tee "$RUNNER_TEMP/plan.txt"
+          version="$(sed -n 's/^version=//p' "$RUNNER_TEMP/plan.txt")"
+          if [ "$(sed -n 's/^bumped=//p' "$RUNNER_TEMP/plan.txt")" = true ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -A package.json package-lock.json Cargo.toml Cargo.lock src-tauri/tauri.conf.json release-notes
+            git commit --quiet -m "chore(release): v$version"
+            git tag -a "v$version" -m "Quicktext $version"
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/v$version"
+            echo "::notice::released as v$version: $(cat "release-notes/$version.txt" | tr '\n' ' ')"
+          fi
+          { echo "skip=false"; echo "sha=$(git rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
+
       - id: m
         run: |
           set -euo pipefail
+          if [ "${{ steps.v.outputs.skip }}" = true ]; then
+            { echo "version="; echo "build=skip"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           version="$(jq -r .version src-tauri/tauri.conf.json)"
           echo "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
             || { echo "::error::version must be x.y.z, got $version"; exit 1; }
@@ -262,6 +322,8 @@ jobs:
       VERSION: ${{ needs.release-meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-meta.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -337,6 +399,8 @@ jobs:
       MAC_LEAF_SHA1: 096f449ba8cd3e70687334442c91aada35b0494a
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-meta.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -449,11 +513,13 @@ jobs:
       cancel-in-progress: false
     env:
       VERSION: ${{ needs.release-meta.outputs.version }}
+      RELEASE_SHA: ${{ needs.release-meta.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.release-meta.outputs.sha }}
           sparse-checkout: |
             scripts
             src-tauri/update-keys
@@ -492,7 +558,7 @@ jobs:
             gh release edit "$tag" --repo "$REPO" --latest
           else
             cat > notes.md <<EOF
-          Quicktext $VERSION (commit ${GITHUB_SHA}).
+          Quicktext $VERSION (commit ${RELEASE_SHA}).
 
           - macOS (Apple silicon): Quicktext_${VERSION}_aarch64.dmg. Self-signed: the first launch needs right-click -> Open (or System Settings -> Privacy & Security).
           - Windows x64: Quicktext_${VERSION}_x64_zh-CN.msi, installs for the current user without administrator rights.
@@ -500,7 +566,7 @@ jobs:
           - Installed copies update themselves from the Latest release (latest-macos.json / latest-windows.json, signed update packages).
           - Quicktext-${VERSION}-Source-deps.zip: source of the third-party dependencies compiled into the binaries (GPL-3.0-or-later).
           EOF
-            gh release create "$tag" --repo "$REPO" --target "$GITHUB_SHA" --latest \
+            gh release create "$tag" --repo "$REPO" --target "$RELEASE_SHA" --latest \
               --title "Quicktext $VERSION" --notes-file notes.md files/*
           fi
           digests="$(gh release view "$tag" --repo "$REPO" --json assets -q '.assets[] | "\(.name)\t\(.digest)"')"
