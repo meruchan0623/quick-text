@@ -1,0 +1,1 @@
+1. 自动更新改为从 GitHub Release 获取
