@@ -67,11 +67,11 @@ test('manifest shape matches the tauri updater format', () => {
     pubDate: '2026-11-11T00:00:00Z',
     baseUrl: 'https://github.com/o/r/releases/download/v0.1.42',
     assets: [
-      { platform: 'darwin-aarch64', name: 'VBookingIM_0.1.42_aarch64.app.tar.gz', signature: 'c2ln\n' },
-      { platform: 'windows-x86_64', name: 'VBookingIM_0.1.42_x64-setup.exe', signature: 'c2ln' },
+      { platform: 'darwin-aarch64', name: 'ExampleApp_0.1.42_aarch64.app.tar.gz', signature: 'c2ln\n' },
+      { platform: 'windows-x86_64', name: 'ExampleApp_0.1.42_x64-setup.exe', signature: 'c2ln' },
     ],
   });
-  assert.equal(m.platforms['darwin-aarch64'].url, 'https://github.com/o/r/releases/download/v0.1.42/VBookingIM_0.1.42_aarch64.app.tar.gz');
+  assert.equal(m.platforms['darwin-aarch64'].url, 'https://github.com/o/r/releases/download/v0.1.42/ExampleApp_0.1.42_aarch64.app.tar.gz');
   assert.equal(m.platforms['darwin-aarch64'].signature, 'c2ln');
   assert.deepEqual(Object.keys(m).sort(), ['notes', 'platforms', 'pub_date', 'version']);
   const ok = { version: '0.1.42', pubDate: 'x', baseUrl: 'https://h/p', assets: [{ platform: 'darwin-aarch64', name: 'a', signature: 's' }] };

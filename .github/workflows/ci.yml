@@ -2,17 +2,23 @@
 #
 # Release jobs (push to main only, after every check job except bench has passed):
 #   release-meta     version; skips everything when GitHub release v<version> already has both installers
-#   release-windows  per-user x64 MSI through the same gated path as scripts/publish-tsim.ps1
+#   release-windows  per-user x64 MSI through the same gated path as scripts/publish-update.ps1
 #                    (package-dependency-sources.ps1 + build-windows.ps1), plus the dependency-sources zip
 #   release-macos    Apple silicon dmg, re-signed with the fixed self-signed identity
 #                    (MAC_DEV_CERTIFICATE / _PASSWORD / MAC_DEV_SIGNING_IDENTITY); the build FAILS unless the
 #                    designated requirement pins MAC_LEAF_SHA1, the certificate of "Quicktext Local Signing"
 #                    that the installed 0.5.x apps are signed with, so macOS keeps their granted permissions
-#   release-publish  attaches both to GitHub release v<version> and marks it Latest (the download page links
-#                    to releases/latest)
-# Both builds use the stable update channel (the TSim servers) and the public key in tauri.conf.json, so
-# copies installed from GitHub update from the TSim servers like every other build. The updater-* releases
-# are never touched: the update feeds of installed clients do not change. An update signature (.sig) is
+#   release-publish  attaches both to GitHub release v<version> and marks it Latest, together with byte-identical
+#                    copies under fixed names (LATEST_ASSETS below)
+#   release-links    when nothing was built, adds any missing fixed-name copy to the existing release v<version>
+# Download pages can link to the fixed names, which always resolve to the Latest release:
+#   https://github.com/<repo>/releases/latest/download/Quicktext_aarch64.dmg
+#   https://github.com/<repo>/releases/latest/download/Quicktext_x64_zh-CN.msi
+# Renaming either file breaks those links.
+# Both builds use the stable update channel, the update servers in the repository variable QT_UPDATE_SERVERS
+# (comma-separated https:// base URLs, production first; unset: the installers never update themselves) and
+# the public key in tauri.conf.json, so copies installed from GitHub update from the same servers as builds
+# published with scripts/publish-update.*. The updater-* releases are never touched. An update signature (.sig) is
 # attached only when TAURI_SIGNING_PRIVATE_KEY verifies against src-tauri/update-keys/current.pub.
 
 name: ci
@@ -30,6 +36,10 @@ permissions:
   contents: read
 
 env:
+  # Fixed-name copies of the installers ("<versioned name>=<fixed name>"), for links to the latest release.
+  LATEST_ASSETS: >-
+    Quicktext_{v}_aarch64.dmg=Quicktext_aarch64.dmg
+    Quicktext_{v}_x64_zh-CN.msi=Quicktext_x64_zh-CN.msi
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   RUST_BACKTRACE: '1'
@@ -219,6 +229,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
+      QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -235,6 +246,9 @@ jobs:
             && printf '%s\n' "$assets" | grep -qx "Quicktext_${version}_aarch64.dmg"; then
             build=false
             echo "::notice::release v$version already has both installers - nothing to build"
+          fi
+          if [ "$build" = true ] && [ -z "$QT_UPDATE_SERVERS" ]; then
+            echo "::warning::repository variable QT_UPDATE_SERVERS is not set - these installers will not update themselves"
           fi
           { echo "version=$version"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
 
@@ -271,10 +285,11 @@ jobs:
           if (-not (Test-Path -LiteralPath $zip)) { throw "missing $zip" }
           "DEPS_ZIP=$zip" >> $env:GITHUB_ENV
 
-      - name: Build per-user MSI (stable channel, same gate as publish-tsim.ps1)
+      - name: Build per-user MSI (stable channel, same gate as publish-update.ps1)
         shell: pwsh
         env:
           QT_UPDATE_CHANNEL: stable
+          QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS }}
         run: |
           & pwsh -NoProfile -File scripts/build-windows.ps1 -Bundle msi -DependencySourcesZip $env:DEPS_ZIP
           if ($LASTEXITCODE -ne 0) { throw 'build-windows failed' }
@@ -362,6 +377,7 @@ jobs:
       - name: Build app (stable channel)
         env:
           QT_UPDATE_CHANNEL: stable
+          QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS }}
         run: |
           printf '{"version":"%s","build":{"beforeBundleCommand":""},"bundle":{"macOS":{"bundleVersion":"%s"}}}' "$VERSION" "$VERSION" > "$RUNNER_TEMP/release.conf.json"
           npx tauri build --target aarch64-apple-darwin --bundles app --config "$RUNNER_TEMP/release.conf.json"
@@ -446,8 +462,12 @@ jobs:
       - name: Attach to GitHub release v${{ needs.release-meta.outputs.version }} (Latest)
         run: |
           set -euo pipefail
-          ls -l files
           tag="v$VERSION"
+          for pair in $LATEST_ASSETS; do
+            src="${pair%%=*}"; src="${src//\{v\}/$VERSION}"; dst="${pair#*=}"
+            cp "files/$src" "files/$dst"
+          done
+          ls -l files
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$tag" --repo "$REPO" --clobber files/*
             gh release edit "$tag" --repo "$REPO" --latest
@@ -457,12 +477,59 @@ jobs:
 
           - macOS (Apple silicon): Quicktext_${VERSION}_aarch64.dmg. Self-signed: the first launch needs right-click -> Open (or System Settings -> Privacy & Security).
           - Windows x64: Quicktext_${VERSION}_x64_zh-CN.msi, installs for the current user without administrator rights.
-          - Installed copies update themselves from the TSim update servers.
+          - Quicktext_aarch64.dmg and Quicktext_x64_zh-CN.msi are identical copies under fixed names, for links to the latest release.
+          - Installed copies update themselves from the project's update servers.
           - Quicktext-${VERSION}-Source-deps.zip: source of the third-party dependencies compiled into the binaries (GPL-3.0-or-later).
           EOF
             gh release create "$tag" --repo "$REPO" --target "$GITHUB_SHA" --latest \
               --title "Quicktext $VERSION" --notes-file notes.md files/*
           fi
-          names="$(gh release view "$tag" --repo "$REPO" --json assets -q '.assets[].name')"
-          printf '%s\n' "$names" | grep -qx "Quicktext_${VERSION}_x64_zh-CN.msi"
-          printf '%s\n' "$names" | grep -qx "Quicktext_${VERSION}_aarch64.dmg"
+          digests="$(gh release view "$tag" --repo "$REPO" --json assets -q '.assets[] | "\(.name)\t\(.digest)"')"
+          digest_of() { printf '%s\n' "$digests" | awk -F'\t' -v n="$1" '$1 == n { print $2 }'; }
+          for pair in $LATEST_ASSETS; do
+            src="${pair%%=*}"; src="${src//\{v\}/$VERSION}"; dst="${pair#*=}"
+            want="$(digest_of "$src")"
+            [ -n "$want" ] || { echo "::error::$tag has no $src"; exit 1; }
+            [ "$(digest_of "$dst")" = "$want" ] || { echo "::error::$tag: $dst is missing or differs from $src"; exit 1; }
+          done
+
+  # Nothing was built (release v<version> already has both installers): make sure it also carries the
+  # fixed-name copies, e.g. for a release published before they existed.
+  release-links:
+    name: release-links
+    needs: release-meta
+    if: needs.release-meta.outputs.build == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.release-meta.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Add missing fixed-name copies to release v${{ needs.release-meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          digests="$(gh release view "$tag" --repo "$REPO" --json assets -q '.assets[] | "\(.name)\t\(.digest)"')"
+          digest_of() { printf '%s\n' "$digests" | awk -F'\t' -v n="$1" '$1 == n { print $2 }'; }
+          mkdir -p files
+          for pair in $LATEST_ASSETS; do
+            src="${pair%%=*}"; src="${src//\{v\}/$VERSION}"; dst="${pair#*=}"
+            want="$(digest_of "$src")"
+            [ -n "$want" ] || { echo "::error::$tag has no $src"; exit 1; }
+            if [ "$(digest_of "$dst")" = "$want" ]; then
+              echo "$dst already matches $src"
+              continue
+            fi
+            gh release download "$tag" --repo "$REPO" --pattern "$src" --dir files --clobber
+            [ "sha256:$(sha256sum "files/$src" | cut -d' ' -f1)" = "$want" ] \
+              || { echo "::error::downloaded $src does not match its digest"; exit 1; }
+            cp "files/$src" "files/$dst"
+            gh release upload "$tag" --repo "$REPO" --clobber "files/$dst"
+            echo "added $dst (copy of $src)"
+          done

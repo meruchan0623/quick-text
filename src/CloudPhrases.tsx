@@ -1,5 +1,5 @@
-// 团队话术 (docs/cloud-phrases.md §6): the read-only list of the phrase table synced from the TSim
-// 客服系统, and its sync settings. Nothing here edits the table: a phrase is viewed, copied into
+// 团队话术 (docs/cloud-phrases.md §6): the read-only list of the phrase table synced from the phrase
+// server, and its sync settings. Nothing here edits the table: a phrase is viewed, copied into
 // 我的指令 (App's save does that, `onCopy`) or switched off on this computer only. Display rules
 // live in ./lib/cloud.ts.
 import { useEffect, useRef, useState } from 'react';
@@ -214,7 +214,16 @@ function PhraseNote({
   return null;
 }
 
-/** 「来自 TSim 客服系统 · v12 · 上次同步 …」 and 「立即同步」, at the end of the toolbar. */
+/** The host of the phrase server for 「来自 …」; 「话术服务器」 when the address does not parse. */
+function sourceName(baseUrl: string): string {
+  try {
+    return new URL(baseUrl.trim()).host || '话术服务器';
+  } catch {
+    return '话术服务器';
+  }
+}
+
+/** 「来自 phrases.example.com · v12 · 上次同步 …」 and 「立即同步」, at the end of the toolbar. */
 function SourceBar({
   state,
   busy,
@@ -230,7 +239,7 @@ function SourceBar({
     <div className="cloud-source">
       <span>
         {[
-          '来自 TSim 客服系统',
+          `来自 ${sourceName(state.settings.base_url)}`,
           status.revision === null ? '尚未同步' : `v${status.revision}`,
           synced === null ? null : `上次同步 ${synced}`,
         ]
@@ -714,7 +723,7 @@ export function CloudSettingsSection({
               <span>服务器地址</span>
               <input
                 value={draft.base_url}
-                placeholder="https://csapi.tsim.tech"
+                placeholder="https://phrases.example.com"
                 spellCheck={false}
                 onChange={(e) => edit({ base_url: e.target.value })}
               />

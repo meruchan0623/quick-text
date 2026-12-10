@@ -31,7 +31,7 @@ const onUpdateProgress = vi.mocked(update.onUpdateProgress);
 
 const info = (version: string, extra: Partial<UpdateInfo> = {}): UpdateInfo => ({
   version,
-  notes: '- 新增：从 TSim 更新服务器检查更新',
+  notes: '- 新增：从更新服务器检查更新',
   pub_date: '2026-11-02T08:00:00Z',
   source: 'production',
   ...extra,

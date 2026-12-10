@@ -1,11 +1,12 @@
 //! Update feed and the shapes of the settings page's manual check (docs/auto-update.md).
 //!
-//! Updates come from the two TSim servers, production and test
-//! (`/mnt/project-files/client-updates/CONTRACT.md` §6): each serves a tauri updater v2 manifest
-//! at `/client-updates/v1/quicktext/<channel>/<macos|windows>/latest.json` (204 when nothing is
-//! published). Both addresses are compiled in; a manifest cannot point the client elsewhere for
-//! the next check. Every check reads both, and the newest version wins ([`pick_newest`]; the same
-//! version on both: production). One server failing does not fail the check.
+//! Updates come from one or two update servers compiled in from `QT_UPDATE_SERVERS`
+//! (comma-separated base URLs, production first, then an optional test server). Each serves a
+//! tauri updater v2 manifest at `/client-updates/v1/quicktext/<channel>/<macos|windows>/latest.json`
+//! (204 when nothing is published). The addresses are fixed at build time; a manifest cannot point
+//! the client elsewhere for the next check. Every check reads all of them, and the newest version
+//! wins ([`pick_newest`]; the same version on both: production). One server failing does not fail
+//! the check. A build without `QT_UPDATE_SERVERS` never contacts an update server.
 //!
 //! The runtime (download, minisign verification, install) is [`crate::autoupdate`]; the background
 //! loop and the manual check in 设置 share it.
@@ -15,11 +16,10 @@ use serde::Serialize;
 
 /// Product segment of the update paths.
 pub const PRODUCT: &str = "quicktext";
-/// The update servers, production first: it wins a tie.
-pub const SERVERS: [(Source, &str); 2] = [
-    (Source::Production, "https://csapi.tsim.tech"),
-    (Source::Test, "https://test-csapi.tsim.tech"),
-];
+/// `QT_UPDATE_SERVERS` as compiled in: e.g. `https://updates.example.com,https://test-updates.example.com`.
+pub const SERVERS_ENV: Option<&str> = option_env!("QT_UPDATE_SERVERS");
+/// At most a production and a test server.
+pub const MAX_SERVERS: usize = 2;
 /// Frontend event with an [`UpdateProgress`] payload.
 pub const PROGRESS_EVENT: &str = "update-download-progress";
 
@@ -42,17 +42,61 @@ pub fn platform_segment() -> Option<&'static str> {
     }
 }
 
-/// The manifest addresses of a channel, production first; `None` for an unknown channel.
-pub fn manifest_urls(channel: &str, platform: &str) -> Option<[(Source, String); 2]> {
+/// The update servers in `spec` (see [`SERVERS_ENV`]): production first, then test. `None` when
+/// `spec` names no server, more than [`MAX_SERVERS`], or one that is not a plain `https://` origin
+/// or path (no query, fragment or credentials).
+pub fn parse_servers(spec: &str) -> Option<Vec<(Source, String)>> {
+    let bases: Vec<&str> = spec
+        .split(',')
+        .map(|b| b.trim().trim_end_matches('/'))
+        .filter(|b| !b.is_empty())
+        .collect();
+    if bases.is_empty() || bases.len() > MAX_SERVERS {
+        return None;
+    }
+    let plain = |b: &str| {
+        b.strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(['?', '#', '@', ' ']))
+    };
+    if !bases.iter().all(|b| plain(b)) {
+        return None;
+    }
+    Some(
+        bases
+            .into_iter()
+            .zip([Source::Production, Source::Test])
+            .map(|(base, source)| (source, base.to_string()))
+            .collect(),
+    )
+}
+
+/// The manifest addresses of a channel on the servers in `spec`, production first; `None` for an
+/// unknown channel or platform, or no usable server.
+pub fn manifest_urls_from(
+    spec: &str,
+    channel: &str,
+    platform: &str,
+) -> Option<Vec<(Source, String)>> {
     if channel != "stable" || !matches!(platform, "macos" | "windows") {
         return None;
     }
-    Some(SERVERS.map(|(source, base)| {
-        (
-            source,
-            format!("{base}/client-updates/v1/{PRODUCT}/{channel}/{platform}/latest.json"),
-        )
-    }))
+    let servers = parse_servers(spec)?;
+    Some(
+        servers
+            .into_iter()
+            .map(|(source, base)| {
+                (
+                    source,
+                    format!("{base}/client-updates/v1/{PRODUCT}/{channel}/{platform}/latest.json"),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// [`manifest_urls_from`] for the servers compiled into this build.
+pub fn manifest_urls(channel: &str, platform: &str) -> Option<Vec<(Source, String)>> {
+    manifest_urls_from(SERVERS_ENV?, channel, platform)
 }
 
 /// The newest of the servers' answers. `Ok(None)`: no server has a newer version (at least one
@@ -162,28 +206,44 @@ mod tests {
     }
 
     #[test]
-    fn both_servers_are_fixed_and_production_comes_first() {
-        let [(first, prod), (second, test)] = manifest_urls("stable", "macos").unwrap();
-        assert_eq!(first, Source::Production);
+    fn servers_come_from_the_build_and_production_comes_first() {
+        let spec = " https://updates.example.com/ , https://test-updates.example.com/api ";
+        let urls = manifest_urls_from(spec, "stable", "macos").unwrap();
         assert_eq!(
-            prod,
-            "https://csapi.tsim.tech/client-updates/v1/quicktext/stable/macos/latest.json"
+            urls,
+            vec![
+                (
+                    Source::Production,
+                    "https://updates.example.com/client-updates/v1/quicktext/stable/macos/latest.json"
+                        .to_string()
+                ),
+                (
+                    Source::Test,
+                    "https://test-updates.example.com/api/client-updates/v1/quicktext/stable/macos/latest.json"
+                        .to_string()
+                ),
+            ]
         );
-        assert_eq!(second, Source::Test);
-        assert_eq!(
-            test,
-            "https://test-csapi.tsim.tech/client-updates/v1/quicktext/stable/macos/latest.json"
-        );
-        let [(_, win), _] = manifest_urls("stable", "windows").unwrap();
-        assert!(win.ends_with("/quicktext/stable/windows/latest.json"));
-        assert!(manifest_urls("beta", "macos").is_none());
-        assert!(manifest_urls("stable", "linux").is_none());
+        let only = manifest_urls_from("https://updates.example.com", "stable", "windows").unwrap();
+        assert_eq!(only.len(), 1);
+        assert!(only[0].1.ends_with("/quicktext/stable/windows/latest.json"));
+        assert!(manifest_urls_from(spec, "beta", "macos").is_none());
+        assert!(manifest_urls_from(spec, "stable", "linux").is_none());
     }
 
     #[test]
-    fn no_github_address_is_left() {
-        for (_, base) in SERVERS {
-            assert!(base.starts_with("https://") && !base.contains("github"));
+    fn unusable_server_lists_disable_updates() {
+        for spec in [
+            "",
+            " , ",
+            "http://updates.example.com",
+            "updates.example.com",
+            "https://",
+            "https://a.example,https://b.example,https://c.example",
+            "https://updates.example.com/?x=1",
+            "https://user:pass@updates.example.com",
+        ] {
+            assert!(parse_servers(spec).is_none(), "{spec:?}");
         }
     }
 

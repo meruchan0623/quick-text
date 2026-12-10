@@ -341,12 +341,12 @@ mod tests {
     fn endpoint_accepts_https_and_loopback_http_only() {
         for (base, url) in [
             (
-                "https://csapi.tsim.tech",
-                "https://csapi.tsim.tech/integrations/quick-text/v1/phrase-table",
+                "https://phrases.example.com",
+                "https://phrases.example.com/integrations/quick-text/v1/phrase-table",
             ),
             (
-                " https://csapi.tsim.tech/api/// ",
-                "https://csapi.tsim.tech/api/integrations/quick-text/v1/phrase-table",
+                " https://phrases.example.com/api/// ",
+                "https://phrases.example.com/api/integrations/quick-text/v1/phrase-table",
             ),
             (
                 "http://localhost:8000",
@@ -361,30 +361,30 @@ mod tests {
                 "http://[::1]:8000/integrations/quick-text/v1/phrase-table",
             ),
             (
-                "HTTPS://CSAPI.TSIM.TECH",
-                "https://csapi.tsim.tech/integrations/quick-text/v1/phrase-table",
+                "HTTPS://PHRASES.EXAMPLE.COM",
+                "https://phrases.example.com/integrations/quick-text/v1/phrase-table",
             ),
             (
                 "http://localhost:8000/integrations/quick-text/v1/phrase-table",
                 "http://localhost:8000/integrations/quick-text/v1/phrase-table",
             ),
             (
-                "https://csapi.tsim.tech/api/integrations/quick-text/v1/phrase-table/",
-                "https://csapi.tsim.tech/api/integrations/quick-text/v1/phrase-table",
+                "https://phrases.example.com/api/integrations/quick-text/v1/phrase-table/",
+                "https://phrases.example.com/api/integrations/quick-text/v1/phrase-table",
             ),
         ] {
             assert_eq!(endpoint(base).unwrap().as_str(), url, "{base}");
         }
         assert_eq!(endpoint("  ").unwrap_err().code, code::NOT_CONFIGURED);
         for base in [
-            "http://csapi.tsim.tech",
+            "http://phrases.example.com",
             "http://127.0.0.2",
             "http://localhost.evil.example",
-            "ftp://csapi.tsim.tech",
-            "csapi.tsim.tech",
-            "https://user:pass@csapi.tsim.tech",
-            "https://csapi.tsim.tech/?a=1",
-            "https://csapi.tsim.tech#x",
+            "ftp://phrases.example.com",
+            "phrases.example.com",
+            "https://user:pass@phrases.example.com",
+            "https://phrases.example.com/?a=1",
+            "https://phrases.example.com#x",
             "https://",
             "https:///integrations/quick-text/v1/phrase-table",
             "not a url",

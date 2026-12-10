@@ -1,5 +1,5 @@
 //! Team phrases (「团队话术」, docs/cloud-phrases.md): the read-only phrase table Quicktext
-//! downloads from the TSim customer-service system, and how it joins the personal
+//! downloads from a phrase server (any server that implements docs/cloud-phrases.md §7), and how it joins the personal
 //! configuration in the engine. Parsing and merging only; the host downloads, caches and
 //! decides when to merge. Nothing here is ever written into the personal configuration.
 use crate::*;
@@ -17,7 +17,7 @@ pub const CLOUD_SCHEMA_VERSION: u64 = 1;
 /// execution results and notifications carry the prefixed id.
 pub const CLOUD_RULE_PREFIX: &str = "cloud:";
 
-// Admission limits, the server's own (TSim_CS spec §2.1), enforced here independently, before
+// Admission limits, the same ones a phrase server should check on save (docs/cloud-phrases.md §1, §7.2), enforced here independently, before
 // anything is cached or compiled: a table that reaches the client some other way cannot make it
 // compile thousands of large patterns, at a sync or at every start from the cache.
 /// Most entries in `rules` (readable or not); a longer table is refused whole

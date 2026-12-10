@@ -1,5 +1,5 @@
 // In-app updates (src-tauri/src/commands/update.rs): the same check as the background auto-update,
-// against both TSim update servers (production and test; the newest version wins, production on a
+// against the update servers built in (production and optionally test; the newest version wins, production on a
 // tie). A found update is downloaded and verified against the key built into the app, then
 // installed by restarting. Version numbers are SemVer 2.0.0 (scripts/version.mjs).
 import { call, listen, type Unlisten } from '../ipc/transport';

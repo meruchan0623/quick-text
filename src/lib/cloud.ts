@@ -1,5 +1,5 @@
 // Team phrases (docs/cloud-phrases.md): display rules for the read-only phrase table synced from the
-// TSim 客服系统, as pure functions. The components are in ../CloudPhrases.tsx.
+// phrase server, as pure functions. The components are in ../CloudPhrases.tsx.
 import type { CloudError, CloudRuleEntry, CloudState } from '../ipc/types';
 import { actionLabel } from '../model';
 import { completeRules, isReadableRule, summarizeAction, type ReadableRule } from './rules';

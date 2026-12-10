@@ -1086,7 +1086,7 @@ mod package_import_tests {
         }
     }
 
-    /// §3: a phrase table from TSim in a ZIP. Replacing keeps the settings it does not have.
+    /// §3: a team phrase table (from a phrase server) in a ZIP. Replacing keeps the settings it does not have.
     #[test]
     fn a_table_package_keeps_the_settings() {
         let world = World::new();

@@ -2,7 +2,7 @@
 
 日期：2026-11-04　状态：实施中
 
-本文件是 Quicktext（本仓库）与 TSim_CS 共用的契约。团队话术的其余规则见 [团队话术](cloud-phrases.md)，服务端见 TSim_CS `docs/specs/2026-10-28-quick-text-cloud-phrases.md`。
+本文件是 Quicktext 客户端与话术服务器共用的契约。团队话术的其余规则与服务器搭建方法见 [团队话术](cloud-phrases.md)（§7）。
 
 ## 1. 「粘贴图片」动作
 
@@ -29,17 +29,17 @@ assets/<asset>          package.json 引用的图片，可有零到多个
 
 - `package.json` 的 `format`：
   - `quicker-text`：Quicktext 配置包（`{format, version, config, unresolved}`，现有格式不变）。
-  - `quicktext-cloud-phrases`：TSim 话术表（`{format, schema_version, revision, updated_at, rules}`，现有格式不变）。
-- 两边都能读两种 `format`。旧的裸 JSON 文件继续可以导入；导出一律是 ZIP。
-- 读取时的安全规则（两边相同，不符合则整包拒绝，不写入任何内容）：
+  - `quicktext-cloud-phrases`：团队话术表（`{format, schema_version, revision, updated_at, rules}`，现有格式不变）。
+- Quicktext 能读两种 `format`，建议话术服务器也都能读。旧的裸 JSON 文件继续可以导入；导出一律是 ZIP。
+- 读取时的安全规则（Quicktext 按此执行，话术服务器建议相同；不符合则整包拒绝，不写入任何内容）：
   - 只取 `package.json` 与匹配 `assets/` + §1 正则的条目，其他条目（如 `__MACOSX/`）忽略且绝不解压到磁盘；路径穿越的名字因此不可能被写出。
   - 条目 ≤ 2100 个；`package.json` ≤ 16 MiB；单张图片 ≤ 10 MiB；解压总量 ≤ 128 MiB。按实际读出的字节数限制，不信任 ZIP 头里声明的大小。拒绝加密条目。
   - 每张图片校验：文件名中的哈希等于内容 SHA-256、扩展名与签名一致。
-- 规则引用的图片在包内和资源库都没有时：该规则仍导入，但禁用并给出提示（Quicktext）；TSim 导入预览时将其列为跳过，原因「图片不在配置包中」。
+- 规则引用的图片在包内和资源库都没有时：该规则仍导入，但禁用并给出提示（Quicktext）；话术服务器导入时建议把它列为跳过，原因「图片不在配置包中」。
 
 ## 4. 操作类型的记录与执行
 
-TSim_CS 记录 Quicktext 的**全部**操作类型：`none`、`text`、`html`、`hotkey`、`send_keys`、`steps`、`replay`、`open`、`reusable`、`common`、`quicker`、`image`。TSim_CS 不解析执行，只校验结构后原样保存，导入导出无损。
+话术服务器应能保存 Quicktext 的**全部**操作类型：`none`、`text`、`html`、`hotkey`、`send_keys`、`steps`、`replay`、`open`、`reusable`、`common`、`quicker`、`image`。服务器不解析执行，只校验结构后原样保存，导入导出无损。
 
 通过同步进入引擎的团队话术只放行以下类型，其余判 `invalid`（诊断码 `automation_not_allowed`），不下发执行：
 
@@ -50,7 +50,7 @@ TSim_CS 记录 Quicktext 的**全部**操作类型：`none`、`text`、`html`、
 | `steps`、`replay` | 能，但步骤里不能有 `common`、`reusable`（`automation_not_allowed`）和 `paste_files`、`paste_image`（`action_not_allowed`） |
 | `none`、`reusable`、`common`、`quicker` | 否：`problem` 为「这类操作不通过团队话术同步运行；可导出配置包后导入「我的指令」，审阅后启用」 |
 
-风险：`open`、`steps`、`replay` 同步后不经坐席确认就可运行，同步密钥或服务器一旦泄露，等于能在所有坐席电脑上运行程序。ZIP 导入「我的指令」时沿用现有审阅流程：自动化动作导入后禁用，用户审阅后手动启用。`html` 正文、`plain_text` 和步骤里的文字同样不得含 `{cliptext}`、`{selection}`、`{param:`。
+风险：`open`、`steps`、`replay` 同步后不经用户确认就可运行，同步密钥或服务器一旦泄露，等于能在所有订阅的电脑上运行程序。ZIP 导入「我的指令」时沿用现有审阅流程：自动化动作导入后禁用，用户审阅后手动启用。`html` 正文、`plain_text` 和步骤里的文字同样不得含 `{cliptext}`、`{selection}`、`{param:`。
 
 ## 5. 同步图片
 
@@ -58,16 +58,18 @@ TSim_CS 记录 Quicktext 的**全部**操作类型：`none`、`text`、`html`、
 
 客户端：话术表 200 或 304 后，下载表中 `image` 动作缺失的资源（缺失时 304 也要补）。超时 15 秒、不跟随重定向、≤ 10 MiB，校验 SHA-256 与签名后原子写入 `assets/`。单张失败不影响其他话术，该话术判 `invalid`（`asset_missing`，「图片尚未下载，将在下次同步时重试」），并在 `last_error` 记 `asset_download`。
 
-## 6. TSim_CS 管理接口（前缀 `/agent/settings/quick-text-phrases`）
+## 6. 服务端管理功能（建议）
 
-| 接口 | 权限 | 说明 |
-| --- | --- | --- |
-| `POST /assets`（multipart `file`） | 编辑 | 校验后保存，返回 `{ "asset": "...", "name": "...", "size": 123 }` |
-| `GET /assets/{asset}` | 查看 | 图片字节，用于预览 |
-| `POST /import-package`（multipart `file`） | 编辑 | 按 §3 解析，保存图片，返回 `{ "package": <package.json 内容>, "assets": ["..."] }`；不改话术表，由前端走现有预览与保存。错误：422 `invalid_package` + 中文 `message` |
-| `GET /export-package` | 查看 | `application/zip`，文件名 `quicktext-cloud-phrases-v<revision>.zip` |
+客户端只依赖 §5 和 [团队话术](cloud-phrases.md) §1 的只读接口，管理端怎么做由服务器自己决定。带编辑界面的服务器通常需要：
 
-`PUT` 保存时，`image` 动作的 `asset` 必须已存在，否则 422（`action.asset`，「图片不存在，请重新上传」）。
+| 功能 | 说明 |
+| --- | --- |
+| 上传图片 | 校验大小与签名，按 §1 算出 `asset` 名保存，返回 `{ "asset": "...", "name": "...", "size": 123 }` |
+| 预览图片 | 按 `asset` 返回图片字节 |
+| 导入 ZIP | 按 §3 解析，保存图片，返回包内的 `package.json` 供预览后保存；不合规时整包拒绝并给出中文原因 |
+| 导出 ZIP | `application/zip`，建议文件名 `quicktext-cloud-phrases-v<revision>.zip` |
+
+保存话术表时，`image` 动作的 `asset` 必须已存在，否则拒绝（「图片不存在，请重新上传」）。
 
 ## 7. Quicktext IPC
 

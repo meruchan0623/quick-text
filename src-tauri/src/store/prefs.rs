@@ -796,7 +796,7 @@ mod tests {
             "app": {
                 "cloud": {
                     "enabled": true,
-                    "base_url": "https://csapi.tsim.tech",
+                    "base_url": "https://phrases.example.com",
                     "key": "qtk_0123.secret-value",
                     "auto_sync_minutes": 60,
                     "disabled_ids": ["b", "a", "b"],
@@ -809,7 +809,7 @@ mod tests {
         let prefs = load_prefs(&dir).unwrap();
         let cloud = prefs.app.cloud.clone().unwrap();
         assert!(cloud.enabled);
-        assert_eq!(cloud.base_url, "https://csapi.tsim.tech");
+        assert_eq!(cloud.base_url, "https://phrases.example.com");
         assert_eq!(cloud.key, "qtk_0123.secret-value");
         assert_eq!(cloud.auto_sync_minutes, 60);
         assert_eq!(cloud.disabled_ids, ["a", "b"]);

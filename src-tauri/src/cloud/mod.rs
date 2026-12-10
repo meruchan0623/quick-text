@@ -1,5 +1,5 @@
 //! Team phrases (「团队话术」, docs/cloud-phrases.md): the read-only phrase table this
-//! app downloads from the TSim customer-service system and runs next to the personal
+//! app downloads from a phrase server (docs/cloud-phrases.md §7) and runs next to the personal
 //! rules.
 //!
 //! - Settings live in `prefs.json` `app.cloud` ([`crate::store::prefs::CloudPrefs`]),

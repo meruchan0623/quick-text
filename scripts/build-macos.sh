@@ -10,7 +10,8 @@
 # survive rebuilds and reinstalls (see that script for why).
 #
 # The app follows the stable update channel (QT_UPDATE_CHANNEL, docs/auto-update.md) unless the
-# variable is already set; QT_UPDATE_CHANNEL= (empty) builds without auto-update.
+# variable is already set; QT_UPDATE_CHANNEL= (empty) builds without auto-update. Auto-update also
+# needs QT_UPDATE_SERVERS (the update servers, src-tauri/src/update.rs); without it the app never checks.
 #
 # Usage: scripts/build-macos.sh [--no-install]
 set -euo pipefail

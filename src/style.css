@@ -2050,7 +2050,7 @@ input[aria-invalid='true'] {
   background: var(--accent-soft);
   color: var(--accent-soft-text);
 }
-/* 「来自 TSim 客服系统 · v12 · 上次同步 …」 and 「立即同步」, at the end of the toolbar. */
+/* 「来自 phrases.example.com · v12 · 上次同步 …」 and 「立即同步」, at the end of the toolbar. */
 .cloud-source {
   display: flex;
   align-items: center;

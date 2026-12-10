@@ -7,6 +7,7 @@
 # The third-party notices are generated here and bundled in place of the committed placeholder
 # (src-tauri\resources\THIRD-PARTY-LICENSES.txt); the placeholder is put back afterwards, whether the build worked or not.
 # The build follows the stable update channel (QT_UPDATE_CHANNEL, docs/auto-update.md) unless the variable is already set.
+# Auto-update also needs QT_UPDATE_SERVERS (the update servers, src-tauri/src/update.rs); without it the app never checks.
 # -CertificateThumbprint (optional): code-signing certificate in Cert:\CurrentUser\My for the exe and the installer.
 param(
     [ValidateSet('nsis','msi')][string]$Bundle = 'msi',

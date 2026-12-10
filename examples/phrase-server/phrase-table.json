@@ -1,0 +1,44 @@
+{
+  "format": "quicktext-cloud-phrases",
+  "schema_version": 1,
+  "revision": 1,
+  "updated_at": "2026-12-10T00:00:00+00:00",
+  "rules": [
+    {
+      "id": "6f1c2a0e-6c55-4b4e-9d43-0d6a3e1f2b7c",
+      "enabled": true,
+      "group": "问候",
+      "description": "开场问候",
+      "ignore_case": false,
+      "match": { "kind": "literal", "value": "nh" },
+      "trigger_mode": "terminator",
+      "terminator": null,
+      "ime_erasure": null,
+      "action": {
+        "type": "text",
+        "method": "paste",
+        "source": { "type": "inline", "value": "您好，很高兴为您服务，请问有什么可以帮您？" }
+      },
+      "parameter": { "type": "default_match" },
+      "notification": { "enabled": false, "message": "" }
+    },
+    {
+      "id": "0b7e9a52-2f0d-4d43-8f5e-7c1f2e9a4d10",
+      "enabled": true,
+      "group": "售后",
+      "description": "退款到账时间",
+      "ignore_case": false,
+      "match": { "kind": "literal", "value": "tkdz" },
+      "trigger_mode": "terminator",
+      "terminator": null,
+      "ime_erasure": null,
+      "action": {
+        "type": "text",
+        "method": "paste",
+        "source": { "type": "inline", "value": "退款一般 3–5 个工作日原路退回，请留意账户通知。" }
+      },
+      "parameter": { "type": "default_match" },
+      "notification": { "enabled": false, "message": "" }
+    }
+  ]
+}

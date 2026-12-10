@@ -159,7 +159,7 @@ interface HistoryEntry { seq: number; at_ms: number; rule_id: string; trigger: T
 
 ### 团队话术（`docs/cloud-phrases.md`）
 
-团队话术是从 TSim 客服系统只读下载的话术表，与个人配置分开存放（下载内容、本机存放、下载规则、合并与状态判定见 `docs/cloud-phrases.md` §1–§4）。四个命令都返回调用后的 `CloudState`，参数名为 snake_case；安全模式下都允许（它们只写 `prefs.json` 和 `cloud-phrases.json`，不写 `active.json` / `revisions/`；安全模式下团队话术不进引擎）。
+团队话术是从话术服务器只读下载的话术表，与个人配置分开存放（下载内容、本机存放、下载规则、合并与状态判定见 `docs/cloud-phrases.md` §1–§4）。四个命令都返回调用后的 `CloudState`，参数名为 snake_case；安全模式下都允许（它们只写 `prefs.json` 和 `cloud-phrases.json`，不写 `active.json` / `revisions/`；安全模式下团队话术不进引擎）。
 
 | 命令 | 参数 | 返回 |
 |---|---|---|

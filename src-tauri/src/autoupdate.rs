@@ -2,8 +2,9 @@
 //!
 //! - The channel is fixed at compile time by `QT_UPDATE_CHANNEL`: `stable` (the local release
 //!   scripts), none for plain local builds, which never contact the update servers.
-//! - The feed is the two TSim servers ([`crate::update::manifest_urls`]): every check reads both
-//!   manifests at once and takes the newest version (production on a tie); one server failing
+//! - The feed is the update servers compiled in from `QT_UPDATE_SERVERS`
+//!   ([`crate::update::manifest_urls`]); a build without them has no auto-update. Every check
+//!   reads all manifests at once and takes the newest version (production on a tie); one server failing
 //!   does not fail the check. The minisign public key is compiled in (`update-keys/current.pub`);
 //!   the plugin verifies every package against it, and `requireSignedVersion` (tauri.conf.json)
 //!   binds the signature to the announced version, so an old signed package cannot be served as a
@@ -71,7 +72,7 @@ struct Ready {
 
 /// Managed state.
 pub struct AutoUpdate {
-    urls: [(Source, String); 2],
+    urls: Vec<(Source, String)>,
     busy: AtomicBool,
     quit_requested: AtomicBool,
     /// What the last manual check found, for 「下载更新」.
@@ -106,7 +107,7 @@ pub fn init(app: &AppHandle, tray_menu: Menu<Wry>) {
     else {
         tracing::info!(
             event = "autoupdate.disabled",
-            "no update channel in this build"
+            "no update channel or update server in this build"
         );
         return;
     };
@@ -162,8 +163,8 @@ fn updater(app: &AppHandle, url: &str, restart: bool) -> Option<tauri_plugin_upd
         .ok()
 }
 
-/// Reads both manifests at once. `Ok(None)`: no newer version; `Err`: both servers failed.
-async fn find(app: &AppHandle, urls: &[(Source, String); 2]) -> Result<Option<Candidate>, String> {
+/// Reads all manifests at once. `Ok(None)`: no newer version; `Err`: every server failed.
+async fn find(app: &AppHandle, urls: &[(Source, String)]) -> Result<Option<Candidate>, String> {
     let tasks: Vec<_> = urls
         .iter()
         .cloned()
@@ -474,7 +475,8 @@ mod tests {
 
     #[test]
     fn the_embedded_key_is_the_one_the_servers_trust() {
-        // CONTRACT.md §3.4: key id EE3CC2F5C7E80903 is the quicktext key the TSim servers accept.
+        // Key id of update-keys/current.pub. A fork that signs with its own key updates this id
+        // together with the key (docs/auto-update.md, 「密钥」).
         use base64::Engine;
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(PUBKEY.trim())

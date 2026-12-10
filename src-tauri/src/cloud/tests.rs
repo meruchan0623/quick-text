@@ -261,12 +261,12 @@ fn without_a_subscription_the_engine_runs_the_personal_configuration() {
     let store = load(&dir);
     publish(&store, vec![personal_rule("mine", "pp")]);
     assert!(engine_is_personal(&store));
-    let mut off = settings("https://csapi.tsim.tech", None);
+    let mut off = settings("https://phrases.example.com", None);
     off.enabled = false;
     apply_settings(&store, &hub(), off).unwrap();
     write_cache(
         &dir,
-        "https://csapi.tsim.tech",
+        "https://phrases.example.com",
         3,
         vec![phrase("a", "aa", "x")],
     );
@@ -651,7 +651,7 @@ fn settings_are_validated_and_the_key_is_write_only() {
     let dir = temp_dir();
     let store = load(&dir);
     let hub = hub();
-    let mut bad = settings("http://csapi.tsim.tech", Some("has space"));
+    let mut bad = settings("http://phrases.example.com", Some("has space"));
     bad.auto_sync_minutes = 7;
     let Err(CommandError::Validation { diagnostics }) = apply_settings(&store, &hub, bad) else {
         panic!("expected a validation error");
@@ -671,20 +671,25 @@ fn settings_are_validated_and_the_key_is_write_only() {
     let state = apply_settings(
         &store,
         &hub,
-        settings(" https://csapi.tsim.tech/ ", Some(" qtk_a.b ")),
+        settings(" https://phrases.example.com/ ", Some(" qtk_a.b ")),
     )
     .unwrap();
-    assert_eq!(state.settings.base_url, "https://csapi.tsim.tech/");
+    assert_eq!(state.settings.base_url, "https://phrases.example.com/");
     assert!(state.settings.has_key);
     assert_eq!(store.lock().cloud.prefs.key, "qtk_a.b");
     let written = std::fs::read_to_string(dir.join("prefs.json")).unwrap();
     assert!(written.contains("qtk_a.b"));
     assert!(!serde_json::to_string(&state).unwrap().contains("qtk_a.b"));
     // Absent keeps the key, "" clears it.
-    let state = apply_settings(&store, &hub, settings("https://csapi.tsim.tech", None)).unwrap();
-    assert!(state.settings.has_key);
     let state =
-        apply_settings(&store, &hub, settings("https://csapi.tsim.tech", Some(""))).unwrap();
+        apply_settings(&store, &hub, settings("https://phrases.example.com", None)).unwrap();
+    assert!(state.settings.has_key);
+    let state = apply_settings(
+        &store,
+        &hub,
+        settings("https://phrases.example.com", Some("")),
+    )
+    .unwrap();
     assert!(!state.settings.has_key);
     // Debug output never shows a key.
     let shown = format!(
@@ -699,11 +704,11 @@ fn settings_are_validated_and_the_key_is_write_only() {
     // The timer follows the interval: 30 minutes, none for 0, none when off.
     let due = hub.next_due().unwrap();
     assert!(due > Instant::now() + Duration::from_secs(29 * 60));
-    let mut manual = settings("https://csapi.tsim.tech", None);
+    let mut manual = settings("https://phrases.example.com", None);
     manual.auto_sync_minutes = 0;
     apply_settings(&store, &hub, manual).unwrap();
     assert_eq!(hub.next_due(), None);
-    let mut off = settings("https://csapi.tsim.tech", None);
+    let mut off = settings("https://phrases.example.com", None);
     off.enabled = false;
     apply_settings(&store, &hub, off).unwrap();
     assert_eq!(hub.next_due(), None);
@@ -745,7 +750,8 @@ fn a_new_address_drops_the_old_table() {
         serde_json::from_slice(&std::fs::read(dir.join("cloud-phrases.json")).unwrap()).unwrap();
     assert_eq!(cached["etag"], "\"e1\"");
     // Another server: the old table goes, from memory and disk.
-    let state = apply_settings(&store, &hub, settings("https://csapi.tsim.tech", None)).unwrap();
+    let state =
+        apply_settings(&store, &hub, settings("https://phrases.example.com", None)).unwrap();
     assert!(state.rules.is_empty());
     assert_eq!(state.status.revision, None);
     assert!(engine_is_personal(&store));

@@ -136,7 +136,7 @@ export const MOCK_APP_VERSION = '0.3.1';
 /** The update both servers announce in the mock (src-tauri/src/update.rs UpdateInfo). */
 export const MOCK_UPDATE: UpdateInfo = {
   version: '0.4.0',
-  notes: '浏览器预览：示例更新说明。\n\n- 新增：从 TSim 更新服务器检查更新',
+  notes: '浏览器预览：示例更新说明。\n\n- 新增：从更新服务器检查更新',
   pub_date: '2026-11-19T02:00:00Z',
   source: 'production',
 };

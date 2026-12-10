@@ -70,6 +70,7 @@ $SourceDirectories = @(
     'crates/platform/src',
     'crates/platform/tests',
     'docs',
+    'examples',
     'scripts',
     'src',
     'src-tauri/capabilities',

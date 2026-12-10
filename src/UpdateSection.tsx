@@ -1,4 +1,4 @@
-// 「更新」 in 设置: the same check as the background auto-update (both TSim update servers, the newer
+// 「更新」 in 设置: the same check as the background auto-update (every update server built in, the newer
 // version wins), then download and verify it, and restart into it. The state lives in App
 // (`useUpdates`), so a check made at startup marks the 设置 button and a download goes on while
 // another page is shown. Talks to the backend through ./lib/update; nothing is opened from the

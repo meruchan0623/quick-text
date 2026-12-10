@@ -2,7 +2,7 @@
 
 日期：2026-10-28　状态：实施中
 
-Quicktext 可以订阅 TSim 客服系统维护的一张「团队话术」表。它与本机的「我的指令」完全分开：同步只读下载，不写 `active.json`，个人指令的保存、回滚、导入导出和 Excel 都不包含团队话术。服务端契约见 TSim_CS 仓库 `docs/specs/2026-10-28-quick-text-cloud-phrases.md`。
+Quicktext 可以订阅一台话术服务器上维护的「团队话术」表，由管理员集中维护、各台客户端定时同步（群控）。它与本机的「我的指令」完全分开：同步只读下载，不写 `active.json`，个人指令的保存、回滚、导入导出和 Excel 都不包含团队话术。服务器不限实现，满足 §1 与 §3 的两个只读接口即可，搭建方法见 §7。
 
 ## 1. 下载内容
 
@@ -35,7 +35,7 @@ Quicktext 可以订阅 TSim 客服系统维护的一张「团队话术」表。�
 
 - `rules[]` 就是 `Rule` 的序列化格式。读不了的条目（未知动作类型、字段类型错）跳过并计入 `unreadable_count`，不影响其他条目。
 - 必须 `format == "quicktext-cloud-phrases"`；`schema_version` 必须是 1 及以下，更高则报 `schema_newer`，保留旧缓存。
-- 客户端准入（与服务端校验相同的上限，客户端独立执行，在写缓存和编译之前）：
+- 客户端准入（客户端独立执行，在写缓存和编译之前；服务端最好在保存时按同样的上限校验）：
   - 整表：`rules` 数组超过 2000 项（含读不了的条目）时整表拒绝，报 `too_many_rules`，在读取任何条目之前判定；保留旧缓存与引擎现状。
   - 逐条：`match.kind` 必须是 `literal`，缩写不超过 64 个字符，正文不超过 20000 个字符；不符合的判为 `invalid`（见 §4），不进编译。
   - 启动时读缓存走同一套准入（防止旧版本写下或手改的缓存）。
@@ -50,7 +50,7 @@ Quicktext 可以订阅 TSim 客服系统维护的一张「团队话术」表。�
   ```
   `auto_sync_minutes` 取 0（仅手动）、15、30、60、120、240；`disabled_ids` 是本机停用的团队话术 id（原始 id，不带前缀）。
 - 数据目录 `cloud-phrases.json`：最近一次成功下载的表，`{ "source": "...", "etag": "...", "synced_at": "RFC3339", "table": { …下载内容… } }`，原子写入。启动时先读它，断网也能用。
-  - `source` 是这份表的下载地址，按下载时同一规则规范化（`base_url` 去首尾空白、末尾 `/` 和已带上的下载路径后拼接路径，协议和主机名小写），例如 `https://csapi.tsim.tech/integrations/quick-text/v1/phrase-table`。
+  - `source` 是这份表的下载地址，按下载时同一规则规范化（`base_url` 去首尾空白、末尾 `/` 和已带上的下载路径后拼接路径，协议和主机名小写），例如 `https://phrases.example.com/integrations/quick-text/v1/phrase-table`。
   - 只有 `source` 与当前 `base_url` 规范化后的下载地址一致时才装载（启动时、修改设置时都核对）。不一致（含没有 `source` 的旧文件、地址为空或非法）的缓存一律不用并尽量删除；删除失败时 `status.last_error` 为 `io`，message 为「旧服务器地址的团队话术缓存（cloud-phrases.json）无法删除，其中的话术不会被使用；请检查数据目录的权限」。因为来源不符的缓存永远不会装载，删除失败也不会让旧服务器的话术在重启后重新生效。
   - `prefs.json` 读不出时本次不启用同步，缓存保持原样（不装载、不删除）。
 
@@ -81,7 +81,7 @@ Quicktext 可以订阅 TSim 客服系统维护的一张「团队话术」表。�
 | `disabled_local` | id 在 `disabled_ids` 里 | 否 |
 | `invalid` | 编译前的检查：个人规则已占用 `cloud:<id>` 这个 id；动作类型不在放行范围（`automation_not_allowed`，见下）；`text` / `send_keys` 不是 `inline` 正文、`send_keys` 带 `syntax_variables` 或步骤要粘贴本机文件（`action_not_allowed`）；`image` 的 `asset` 不合规（`image_asset`）或图片不在资源库（`asset_missing`，「图片尚未下载，将在下次同步时重试」）；`match.kind` 不是 `literal`（`regex_not_allowed`，「团队话术只支持普通缩写，不支持正则」）；缩写超过 64 个字符（`match_too_long`）；正文超过 20000 个字符（`body_too_long`，`html` 与 `plain_text` 各自计算）；正文（含 `html` 与 `plain_text`）含 `{cliptext}`、`{selection}` 或 `{param:`（子串判断，偏保守）。通过以上检查的才进宽松编译，编译失败的也判 `invalid`。`problem` 记中文原因 | 否 |
 
-放行的动作类型：`text`、`send_keys`（`inline` 正文）、`html`、`hotkey`、`image`、`open`、`steps`、`replay`。`steps`、`replay` 的步骤里有 `common`、`reusable` 判 `automation_not_allowed`，有 `paste_files`、`paste_image` 判 `action_not_allowed`，步骤里的文字和 HTML 同样受正文长度和占位符限制。`none`、`reusable`、`common`、`quicker` 判 `invalid`（`automation_not_allowed`），problem 为「这类操作不通过团队话术同步运行；可导出配置包后导入「我的指令」，审阅后启用」。`open`、`steps`、`replay` 同步后不经坐席确认就可运行，服务器被攻破或同步密钥泄露时，等于能在所有坐席电脑上运行程序，所以要像管理部署权限一样管理同步密钥和话术编辑权限。正文不能把本机剪贴板、选中文字或动作参数带进输出（这三种占位符的诊断码为 `local_data_placeholder`，problem「正文含 {cliptext}、{selection} 或 {param:…}，团队话术只输出固定文字」）。`image` 的显示名不作为模板读取。日期占位符 `{0:…}` 照常可用。被判 `invalid` 的话术不进生效配置，执行时也就不会为它们读取剪贴板或选区。TSim 服务端保存时同样拒绝这三种占位符。
+放行的动作类型：`text`、`send_keys`（`inline` 正文）、`html`、`hotkey`、`image`、`open`、`steps`、`replay`。`steps`、`replay` 的步骤里有 `common`、`reusable` 判 `automation_not_allowed`，有 `paste_files`、`paste_image` 判 `action_not_allowed`，步骤里的文字和 HTML 同样受正文长度和占位符限制。`none`、`reusable`、`common`、`quicker` 判 `invalid`（`automation_not_allowed`），problem 为「这类操作不通过团队话术同步运行；可导出配置包后导入「我的指令」，审阅后启用」。`open`、`steps`、`replay` 同步后不经用户确认就可运行，服务器被攻破或同步密钥泄露时，等于能在所有订阅的电脑上运行程序，所以要像管理部署权限一样管理同步密钥和话术编辑权限。正文不能把本机剪贴板、选中文字或动作参数带进输出（这三种占位符的诊断码为 `local_data_placeholder`，problem「正文含 {cliptext}、{selection} 或 {param:…}，团队话术只输出固定文字」）。`image` 的显示名不作为模板读取。日期占位符 `{0:…}` 照常可用。被判 `invalid` 的话术不进生效配置，执行时也就不会为它们读取剪贴板或选区。建议服务端保存时同样拒绝这三种占位符，让编辑者当场看到问题。
 
 引擎装载生效配置时，`config` 与 `compiled` 在同时持有两把锁（先 `config` 后 `compiled`，与 macOS 输入回调的顺序一致）的情况下一起替换，读取方不会看到「新缩写 + 旧正文」的组合。候选在匹配时就从同一份快照里取出规则副本（macOS 回调同时持两把锁匹配并按 id 取规则；Windows 从匹配用的 `compiled` 里取规则），执行器执行的是候选自带的 `rule.action`。所以替换之前匹配到的候选按它匹配时的规则执行，与在同步前一刻输入等价。仅团队话术变化的重新装载（同步更新、本机停用或启用、同步设置变化）**不**递增 `engine.generation`、不设置取消：执行器在逐字删除缩写、逐字输出时持续检查代次，递增会让正在执行的指令（包括个人指令）中途停止并留下残缺输入。保存、回滚、导入个人配置时照旧暂停、取消并递增代次。
 
@@ -142,3 +142,46 @@ interface CloudState {
 - 「参数设置」新增「团队话术同步」：开关、服务器地址、同步密钥（只写，已设置时显示「已设置」并可替换或清除）、自动同步间隔、「保存并同步」。
 - 运行记录中 `cloud:` 开头的规则 id 用团队话术表查名称。
 - 总开关「启用文本指令」同时控制两张表。
+
+## 7. 搭建话术服务器
+
+任何能按下面规则回应两个 `GET` 的 HTTP 服务都可以作为话术服务器：自研后台、现有业务系统里加两个接口、对象存储加网关，或仓库里的[参考服务器](../examples/phrase-server/)（Node.js 18+，零依赖，约 150 行）。客户端只读，不会向服务器写任何东西。
+
+### 7.1 必须实现的接口
+
+客户端把「服务器地址」（下称 `{base}`，去掉末尾 `/`）拼上固定路径：
+
+| 接口 | 成功 | 其他响应 |
+| --- | --- | --- |
+| `GET {base}/integrations/quick-text/v1/phrase-table` | 200，正文为 §1 的 JSON（≤ 2 MiB），建议带 `ETag` | 请求带 `If-None-Match` 且表没变时回 304；密钥无效回 401 或 403 |
+| `GET {base}/integrations/quick-text/v1/phrase-assets/{asset}` | 200，图片字节（≤ 10 MiB），建议 `Cache-Control: private, max-age=31536000, immutable` | 没有这张图回 404；密钥无效同上 |
+
+- 鉴权：两个接口都带 `Authorization: Bearer <同步密钥>`。密钥是服务端自己发放的任意可见 ASCII 字符串，客户端不解析。建议能按人或按部门发放、单独作废，并用定长比较防计时攻击。
+- `{asset}` 是 `<文件内容 SHA-256 小写十六进制>.<png|jpg|gif|bmp|webp>`。客户端下载后会重新算哈希、检查文件签名，不符就丢弃，所以服务端按内容寻址存图即可。
+- 不要用重定向：客户端不跟随 3xx，会按 `http_status` 报错。
+- 必须是 `https://`；`http://` 只在 `localhost`、`127.0.0.1`、`[::1]` 上被接受，用于本机调试。
+- `ETag` 可以是表内容的哈希，也可以是 `revision`。不回 `ETag` 也能用，只是每次都整表下载。
+- 地址可以带路径前缀（如 `https://example.com/api`），客户端照样拼接；用户把完整下载地址填进来时客户端会去掉重复的路径。
+
+### 7.2 话术表怎么来
+
+`rules[]` 的每一项就是 Quicktext 配置里的规则（`Rule`）。最简单的维护方式：
+
+1. 管理员在自己的 Quicktext 里建好、试好指令。
+2. 「导出」ZIP 配置包，`package.json` 里的 `config.rules` 就是现成的规则数组，`assets/` 就是要放到服务器上的图片。
+3. 把规则放进 §1 格式的表里，`revision` 加 1，发布。客户端在下一个同步周期（或用户点「立即同步」）拿到新表。
+
+在已有后台里做编辑界面时，建议：
+
+- 保存时按 §1 的上限和 §4 的放行规则校验，在服务端就拒绝客户端会判 `invalid` 的条目（正则缩写、超长、含 `{cliptext}` / `{selection}` / `{param:` 的正文、不放行的动作类型、引用了不存在的图片）。
+- 对所有动作类型做结构校验后原样保存，不要丢弃不认识的字段，这样导入导出无损。
+- 提供 ZIP 导入导出，格式同 [粘贴预设图片与 ZIP 配置包](image-and-zip-package.md) §3，`package.json` 的 `format` 为 `quicktext-cloud-phrases`；Quicktext 的「导入」也能直接读这种 ZIP。
+- 删除条目时，可以先把 `enabled` 改成 `false` 发布一段时间，各客户端会显示「云端已停用」，比直接消失更容易被注意到。
+
+### 7.3 安全
+
+团队话术里的 `open`、`steps`、`replay` 同步后不经确认就会在每台客户端上运行。谁能改话术表、谁拿到同步密钥，谁就能在所有订阅的电脑上打开网页、文件或程序。所以：
+
+- 话术编辑权限和密钥发放按部署权限管理，保留修改记录。
+- 只对内网或必要的出口开放服务，前面放 TLS 反向代理。
+- 密钥泄露时作废旧密钥、发新密钥；客户端在「参数设置 → 团队话术同步」替换即可。
