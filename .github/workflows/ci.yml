@@ -9,17 +9,19 @@
 #                    designated requirement pins MAC_LEAF_SHA1, the certificate of "Quicktext Local Signing"
 #                    that the installed 0.5.x apps are signed with, so macOS keeps their granted permissions
 #   release-publish  attaches both to GitHub release v<version> and marks it Latest, together with byte-identical
-#                    copies under fixed names (LATEST_ASSETS below)
+#                    copies under fixed names (LATEST_ASSETS below) and the update manifests latest-{macos,windows}.json
 #   release-links    when nothing was built, adds any missing fixed-name copy to the existing release v<version>
 # Download pages can link to the fixed names, which always resolve to the Latest release:
 #   https://github.com/<repo>/releases/latest/download/Quicktext_aarch64.dmg
 #   https://github.com/<repo>/releases/latest/download/Quicktext_x64_zh-CN.msi
 # Renaming either file breaks those links.
-# Both builds use the stable update channel, the update servers in the repository variable QT_UPDATE_SERVERS
-# (comma-separated https:// base URLs, production first; unset: the installers never update themselves) and
-# the public key in tauri.conf.json, so copies installed from GitHub update from the same servers as builds
-# published with scripts/publish-update.*. The updater-* releases are never touched. An update signature (.sig) is
-# attached only when TAURI_SIGNING_PRIVATE_KEY verifies against src-tauri/update-keys/current.pub.
+# Auto-update feed: GitHub releases. Both builds compile in the stable channel and QT_UPDATE_SERVERS, which
+# defaults to this repository's latest release (releases/latest/download/latest-{platform}.json; the repository
+# variable QT_UPDATE_SERVERS overrides it, see src-tauri/src/update.rs). Every release carries
+# latest-macos.json / latest-windows.json pointing at its own signed update packages, so installed copies update
+# to whatever release is Latest. The update packages are signed with TAURI_SIGNING_PRIVATE_KEY; a key that does
+# not verify against src-tauri/update-keys/current.pub fails the release instead of shipping a release that
+# installed copies cannot update to. The old updater-* releases are never touched.
 
 name: ci
 
@@ -40,6 +42,8 @@ env:
   LATEST_ASSETS: >-
     Quicktext_{v}_aarch64.dmg=Quicktext_aarch64.dmg
     Quicktext_{v}_x64_zh-CN.msi=Quicktext_x64_zh-CN.msi
+  # Update feed compiled into release builds (src-tauri/src/update.rs).
+  QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS || format('https://github.com/{0}/releases/latest/download/latest-{{platform}}.json', github.repository) }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   RUST_BACKTRACE: '1'
@@ -229,7 +233,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -246,9 +249,6 @@ jobs:
             && printf '%s\n' "$assets" | grep -qx "Quicktext_${version}_aarch64.dmg"; then
             build=false
             echo "::notice::release v$version already has both installers - nothing to build"
-          fi
-          if [ "$build" = true ] && [ -z "$QT_UPDATE_SERVERS" ]; then
-            echo "::warning::repository variable QT_UPDATE_SERVERS is not set - these installers will not update themselves"
           fi
           { echo "version=$version"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
 
@@ -289,12 +289,11 @@ jobs:
         shell: pwsh
         env:
           QT_UPDATE_CHANNEL: stable
-          QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS }}
         run: |
           & pwsh -NoProfile -File scripts/build-windows.ps1 -Bundle msi -DependencySourcesZip $env:DEPS_ZIP
           if ($LASTEXITCODE -ne 0) { throw 'build-windows failed' }
 
-      - name: Collect assets (+ update signature only if it matches the embedded key)
+      - name: Collect assets and the update signature (must match the embedded key)
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -313,8 +312,8 @@ jobs:
                  --base-url https://example.invalid/check --out "$RUNNER_TEMP/check.json" "windows-x86_64=out/$msi"; then
             echo "update signature verified against current.pub"
           else
-            rm -f "out/$msi.sig"
-            echo "::warning::no update signature attached: TAURI_SIGNING_PRIVATE_KEY is missing or does not match src-tauri/update-keys/current.pub"
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is missing or does not match src-tauri/update-keys/current.pub: installed copies could not update to this release"
+            exit 1
           fi
           ls -l out
 
@@ -377,7 +376,6 @@ jobs:
       - name: Build app (stable channel)
         env:
           QT_UPDATE_CHANNEL: stable
-          QT_UPDATE_SERVERS: ${{ vars.QT_UPDATE_SERVERS }}
         run: |
           printf '{"version":"%s","build":{"beforeBundleCommand":""},"bundle":{"macOS":{"bundleVersion":"%s"}}}' "$VERSION" "$VERSION" > "$RUNNER_TEMP/release.conf.json"
           npx tauri build --target aarch64-apple-darwin --bundles app --config "$RUNNER_TEMP/release.conf.json"
@@ -401,7 +399,7 @@ jobs:
           short=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
           [ "$short" = "$VERSION" ] || { echo "::error::CFBundleShortVersionString is $short, expected $VERSION"; exit 1; }
 
-      - name: Package DMG (+ update bundle only if its signature matches the embedded key)
+      - name: Package DMG and the signed update bundle (must match the embedded key)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -422,7 +420,8 @@ jobs:
             mv "$bundle" "$bundle.sig" out/
             echo "update bundle signature verified against current.pub"
           else
-            echo "::warning::no update bundle attached: TAURI_SIGNING_PRIVATE_KEY is missing or does not match src-tauri/update-keys/current.pub"
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is missing or does not match src-tauri/update-keys/current.pub: installed copies could not update to this release"
+            exit 1
           fi
           (cd out && shasum -a 256 Quicktext_*.dmg Quicktext_*.app.tar.gz 2>/dev/null > SHA256SUMS-macos.txt || true)
           ls -l out
@@ -453,11 +452,31 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+            src-tauri/update-keys
+            release-notes
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: files
           merge-multiple: true
+
+      - name: Update manifests (latest-macos.json, latest-windows.json)
+        run: |
+          set -euo pipefail
+          base="https://github.com/$REPO/releases/download/v$VERSION"
+          notes="release-notes/$VERSION.txt"
+          if [ -f "$notes" ]; then notes_text="$(cat "$notes")"; else notes_text="Quicktext $VERSION"; fi
+          node scripts/update-manifest.mjs --version "$VERSION" --pubkey src-tauri/update-keys/current.pub \
+            --base-url "$base" --notes "$notes_text" --out files/latest-macos.json \
+            "darwin-aarch64=files/Quicktext_${VERSION}_aarch64.app.tar.gz"
+          node scripts/update-manifest.mjs --version "$VERSION" --pubkey src-tauri/update-keys/current.pub \
+            --base-url "$base" --notes "$notes_text" --out files/latest-windows.json \
+            "windows-x86_64=files/Quicktext_${VERSION}_x64_zh-CN.msi"
+          cat files/latest-macos.json files/latest-windows.json
 
       - name: Attach to GitHub release v${{ needs.release-meta.outputs.version }} (Latest)
         run: |
@@ -478,7 +497,7 @@ jobs:
           - macOS (Apple silicon): Quicktext_${VERSION}_aarch64.dmg. Self-signed: the first launch needs right-click -> Open (or System Settings -> Privacy & Security).
           - Windows x64: Quicktext_${VERSION}_x64_zh-CN.msi, installs for the current user without administrator rights.
           - Quicktext_aarch64.dmg and Quicktext_x64_zh-CN.msi are identical copies under fixed names, for links to the latest release.
-          - Installed copies update themselves from the project's update servers.
+          - Installed copies update themselves from the Latest release (latest-macos.json / latest-windows.json, signed update packages).
           - Quicktext-${VERSION}-Source-deps.zip: source of the third-party dependencies compiled into the binaries (GPL-3.0-or-later).
           EOF
             gh release create "$tag" --repo "$REPO" --target "$GITHUB_SHA" --latest \
@@ -491,6 +510,9 @@ jobs:
             want="$(digest_of "$src")"
             [ -n "$want" ] || { echo "::error::$tag has no $src"; exit 1; }
             [ "$(digest_of "$dst")" = "$want" ] || { echo "::error::$tag: $dst is missing or differs from $src"; exit 1; }
+          done
+          for name in latest-macos.json latest-windows.json "Quicktext_${VERSION}_aarch64.app.tar.gz" "Quicktext_${VERSION}_x64_zh-CN.msi.sig"; do
+            [ -n "$(digest_of "$name")" ] || { echo "::error::$tag has no $name"; exit 1; }
           done
 
   # Nothing was built (release v<version> already has both installers): make sure it also carries the

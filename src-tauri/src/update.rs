@@ -1,9 +1,14 @@
 //! Update feed and the shapes of the settings page's manual check (docs/auto-update.md).
 //!
-//! Updates come from one or two update servers compiled in from `QT_UPDATE_SERVERS`
-//! (comma-separated base URLs, production first, then an optional test server). Each serves a
-//! tauri updater v2 manifest at `/client-updates/v1/quicktext/<channel>/<macos|windows>/latest.json`
-//! (204 when nothing is published). The addresses are fixed at build time; a manifest cannot point
+//! Updates come from one or two feeds compiled in from `QT_UPDATE_SERVERS` (comma separated,
+//! production first, then an optional test feed). A feed is either
+//! - a manifest URL template with `{platform}` (and optionally `{channel}`), e.g. the GitHub
+//!   release feed `https://github.com/OWNER/REPO/releases/latest/download/latest-{platform}.json`;
+//! - or an update server base URL, which serves the manifest at
+//!   `/client-updates/v1/quicktext/<channel>/<macos|windows>/latest.json` (204 when nothing is
+//!   published).
+//!
+//! Either way the answer is a tauri updater v2 manifest. The addresses are fixed at build time; a manifest cannot point
 //! the client elsewhere for the next check. Every check reads all of them, and the newest version
 //! wins ([`pick_newest`]; the same version on both: production). One server failing does not fail
 //! the check. A build without `QT_UPDATE_SERVERS` never contacts an update server.
@@ -16,7 +21,9 @@ use serde::Serialize;
 
 /// Product segment of the update paths.
 pub const PRODUCT: &str = "quicktext";
-/// `QT_UPDATE_SERVERS` as compiled in: e.g. `https://updates.example.com,https://test-updates.example.com`.
+/// `QT_UPDATE_SERVERS` as compiled in: e.g.
+/// `https://github.com/OWNER/REPO/releases/latest/download/latest-{platform}.json` or
+/// `https://updates.example.com,https://test-updates.example.com`.
 pub const SERVERS_ENV: Option<&str> = option_env!("QT_UPDATE_SERVERS");
 /// At most a production and a test server.
 pub const MAX_SERVERS: usize = 2;
@@ -42,13 +49,20 @@ pub fn platform_segment() -> Option<&'static str> {
     }
 }
 
-/// The update servers in `spec` (see [`SERVERS_ENV`]): production first, then test. `None` when
-/// `spec` names no server, more than [`MAX_SERVERS`], or one that is not a plain `https://` origin
-/// or path (no query, fragment or credentials).
+/// The feeds in `spec` (see [`SERVERS_ENV`]): production first, then test. `None` when `spec`
+/// names no feed, more than [`MAX_SERVERS`], or one that is not a plain `https://` URL (no query,
+/// fragment or credentials).
 pub fn parse_servers(spec: &str) -> Option<Vec<(Source, String)>> {
     let bases: Vec<&str> = spec
         .split(',')
-        .map(|b| b.trim().trim_end_matches('/'))
+        .map(|b| {
+            let b = b.trim();
+            if b.contains("{platform}") {
+                b
+            } else {
+                b.trim_end_matches('/')
+            }
+        })
         .filter(|b| !b.is_empty())
         .collect();
     if bases.is_empty() || bases.len() > MAX_SERVERS {
@@ -85,10 +99,13 @@ pub fn manifest_urls_from(
         servers
             .into_iter()
             .map(|(source, base)| {
-                (
-                    source,
-                    format!("{base}/client-updates/v1/{PRODUCT}/{channel}/{platform}/latest.json"),
-                )
+                let url = if base.contains("{platform}") {
+                    base.replace("{platform}", platform)
+                        .replace("{channel}", channel)
+                } else {
+                    format!("{base}/client-updates/v1/{PRODUCT}/{channel}/{platform}/latest.json")
+                };
+                (source, url)
             })
             .collect(),
     )
@@ -229,6 +246,30 @@ mod tests {
         assert!(only[0].1.ends_with("/quicktext/stable/windows/latest.json"));
         assert!(manifest_urls_from(spec, "beta", "macos").is_none());
         assert!(manifest_urls_from(spec, "stable", "linux").is_none());
+    }
+
+    #[test]
+    fn a_feed_with_platform_is_a_manifest_template() {
+        let github = "https://github.com/o/r/releases/latest/download/latest-{platform}.json";
+        let urls = manifest_urls_from(github, "stable", "windows").unwrap();
+        assert_eq!(
+            urls,
+            vec![(
+                Source::Production,
+                "https://github.com/o/r/releases/latest/download/latest-windows.json".to_string()
+            )]
+        );
+        let both = manifest_urls_from(
+            "https://a.example/{channel}/{platform}.json,https://test.example",
+            "stable",
+            "macos",
+        )
+        .unwrap();
+        assert_eq!(both[0].1, "https://a.example/stable/macos.json");
+        assert_eq!(
+            both[1].1,
+            "https://test.example/client-updates/v1/quicktext/stable/macos/latest.json"
+        );
     }
 
     #[test]

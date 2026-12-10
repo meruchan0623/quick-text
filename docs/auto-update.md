@@ -1,20 +1,50 @@
 # 自动更新与发布
 
-Quicktext 的自动更新包在本机签名打包后上传到自己的更新服务器；首次安装用的安装包由 GitHub Actions 发布到 GitHub Release（见下文「GitHub Release」）。更新服务器不绑定任何厂商，接口见「更新服务器」一节。
+Quicktext 默认从 GitHub Release 自动更新：推送 main 后 GitHub Actions 构建、签名并发布 Release，每个 Release 带上更新清单 `latest-macos.json` / `latest-windows.json`，已安装的客户端从 Latest Release 读取清单并更新。Fork 后也可以换成自建更新服务器（见「自建更新服务器」）。
 
 ## 客户端（`src-tauri/src/autoupdate.rs`、`src-tauri/src/update.rs`）
 
-- 更新服务器在编译时由环境变量 `QT_UPDATE_SERVERS` 写进程序，远端不能改写。值是逗号分隔的 `https://` 基础地址，最多两个：第一个是正式服，第二个（可选）是测试服，例如 `https://updates.example.com,https://test-updates.example.com`。客户端请求 `{基础地址}/client-updates/v1/quicktext/stable/{macos|windows}/latest.json`。
-- 配了两台时，每次检查同时请求两份清单，取版本较新的那份；版本相同时用正式服。一台失败时只用另一台，两台都失败才算检查失败；都返回 204 或旧版本，就是已是最新。
-- 渠道在编译时由 `QT_UPDATE_CHANNEL` 写入，只认 `stable`。发布脚本和 `scripts/build-*.{sh,ps1}` 默认都设成 `stable`。没有渠道或没有 `QT_UPDATE_SERVERS`（例如直接运行 `tauri build`、`tauri dev`）时不访问更新服务器，设置页的「检查更新」会提示本机构建不能检查。
+- 更新源在编译时由环境变量 `QT_UPDATE_SERVERS` 写进程序，远端不能改写。值是逗号分隔的 `https://` 地址，最多两个：第一个是正式源，第二个（可选）是测试源。每一项可以是：
+  - 清单地址模板，含 `{platform}`（换成 `macos` / `windows`），可选 `{channel}`。GitHub Release 用的就是这种：`https://github.com/<owner>/<repo>/releases/latest/download/latest-{platform}.json`；
+  - 或自建更新服务器的基础地址，客户端请求 `{基础地址}/client-updates/v1/quicktext/stable/{macos|windows}/latest.json`。
+- CI 构建默认用本仓库的 GitHub Release 模板；仓库变量 `QT_UPDATE_SERVERS` 可以覆盖它。
+- 配了两个源时，每次检查同时请求两份清单，取版本较新的那份；版本相同时用正式源。一个失败时只用另一个，都失败才算检查失败；都返回 204 或旧版本，就是已是最新。
+- 渠道在编译时由 `QT_UPDATE_CHANNEL` 写入，只认 `stable`。发布脚本和 `scripts/build-*.{sh,ps1}` 默认都设成 `stable`。没有渠道或没有 `QT_UPDATE_SERVERS`（例如直接运行 `tauri build`、`tauri dev`）时不检查更新，设置页的「检查更新」会提示本机构建不能检查。
 - 后台：启动 60 秒后检查一次，之后每 6 小时检查一次。发现新版本就在后台下载，用内嵌公钥验证 minisign 签名（`requireSignedVersion`：签名必须绑定版本号，防止降级）。验证通过后，托盘菜单顶部出现「重启以更新到 x.y.z」，同时弹出系统通知。不重启也可以：之后从托盘点「退出全部」时会静默安装。关机等其他退出方式不会安装。
-- 设置页「检查更新」走同一套逻辑：显示版本、日期、更新说明，来自测试服时加「测试服」标记 →「下载更新」（有进度条，下载后验签）→「重启并更新」。
+- 设置页「检查更新」走同一套逻辑：显示版本、日期、更新说明，来自测试源时加「测试服」标记 →「下载更新」（有进度条，下载后验签）→「重启并更新」。
 - 下载好的包会记住提供它的清单地址。退出时安装要恢复这次更新，用的就是这个地址。
+- 清单和更新包的下载会跟随重定向（GitHub 的 `releases/latest/download/…` 会跳转到文件存储）；安全性靠签名验证，不靠下载地址。
 - Windows 只有 MSI 安装版能自动更新，便携版 ZIP 不会。
 
-## 更新服务器
+## GitHub Release（默认更新源）
 
-任何能提供下面两个接口的服务都可以，最简单的是对象存储或静态文件服务加一个上传入口。
+推送 main 后，`ci` 工作流在全部检查通过时构建安装包，发布到 GitHub Release `v<版本>` 并标记为 Latest；同一版本已经发布过就不再构建。每个 Release 附带：
+
+- 安装包 `Quicktext_<v>_aarch64.dmg`、`Quicktext_<v>_x64_zh-CN.msi`，以及内容完全相同、文件名固定的副本 `Quicktext_aarch64.dmg`、`Quicktext_x64_zh-CN.msi`；
+- 更新包 `Quicktext_<v>_aarch64.app.tar.gz`（macOS）与 MSI 本身（Windows），各带 `.sig`；
+- 更新清单 `latest-macos.json`、`latest-windows.json`，由 `scripts/update-manifest.mjs` 生成（先用 `src-tauri/update-keys/current.pub` 验签），更新说明取 `release-notes/<版本>.txt`；
+- `Quicktext-<v>-Source-deps.zip`、`SHA256SUMS-{macos,windows}.txt`。
+
+更新签名私钥放在仓库 secret `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥缺失或与 `current.pub` 不配对时发布直接失败，不会发出一个已装客户端升不上去的版本。
+
+已装客户端总是读 Latest Release 的清单，所以只有标记为 Latest 的版本会被推送给用户；把某个 Release 取消 Latest，客户端就停在之前的版本。
+
+下载页可以直接链接固定文件名，始终下载 Latest Release 中的版本：
+
+- `https://github.com/<owner>/<repo>/releases/latest/download/Quicktext_aarch64.dmg`
+- `https://github.com/<owner>/<repo>/releases/latest/download/Quicktext_x64_zh-CN.msi`
+
+改名会让这些链接失效（文件名定义在 `ci.yml` 的 `LATEST_ASSETS`）。
+
+### 从旧更新源迁移
+
+0.5.3 及更早的版本把更新源（自建服务器地址）编在程序里，看不到 GitHub 上的清单。要让它们迁移过来，需要往旧更新源再发布一次「桥接版本」：GitHub 上发布某个版本后，在打包机上把 `QT_UPDATE_SERVERS` 设为 GitHub 模板（`https://github.com/<owner>/<repo>/releases/latest/download/latest-{platform}.json`），`QT_PUBLISH_URL` / `QT_PUBLISH_KEY` 设为旧服务器，用 `scripts/publish-update.*` 以同一版本号构建并上传（见「发布到自建更新服务器」）。旧客户端升到桥接版本后，之后就从 GitHub 更新；旧服务器上不必再发新版本。
+
+原先的手动过渡工作流 `release`（GitHub `updater-stable` 更新源）已删除；`updater-*` 这两个 Release 保持原样，不再更新。
+
+## 自建更新服务器
+
+不用 GitHub Release 时，任何能提供下面两个接口的服务都可以，最简单的是对象存储或静态文件服务加一个上传入口。
 
 ### 客户端读取（必需）
 
@@ -38,7 +68,6 @@ Quicktext 的自动更新包在本机签名打包后上传到自己的更新服�
 
   macOS 的平台键是 `darwin-aarch64`，包为 `Quicktext_<v>_aarch64.app.tar.gz`。`scripts/update-manifest.mjs` 能从签好的包生成这份清单，并先用公钥验签。
 - 还没有发布任何版本时回 204。
-- 不要用重定向指向别的主机：更新包地址直接写在 `url` 里即可。
 
 ### 发布上传（可选，发布脚本使用）
 
@@ -56,23 +85,9 @@ Quicktext 的自动更新包在本机签名打包后上传到自己的更新服�
 
 成功回 2xx。服务端收到后应当用同一把公钥验签（签名须绑定版本号），再更新对应平台的 `latest.json`。不想做上传接口，也可以用 `--dry-run` / `-DryRun` 只构建签名，再自己把包和 `update-manifest.mjs` 生成的清单放到静态服务上。
 
-## GitHub Release
+## 发布到自建更新服务器（本机脚本）
 
-推送 main 后，`ci` 工作流在全部检查通过时构建安装包，发布到 GitHub Release `v<版本>` 并标记为 Latest；同一版本已经发布过就不再构建。构建用仓库变量（Settings → Secrets and variables → Actions → Variables）`QT_UPDATE_SERVERS` 作为更新服务器；没设时照常发布，但装上的客户端不会自动更新，工作流会给出警告。每个 Release 附带：
-
-- `Quicktext_<v>_aarch64.dmg`、`Quicktext_<v>_x64_zh-CN.msi`，以及内容完全相同、文件名固定的副本 `Quicktext_aarch64.dmg`、`Quicktext_x64_zh-CN.msi`；
-- `Quicktext-<v>-Source-deps.zip`、`SHA256SUMS-{macos,windows}.txt`。
-
-下载页可以直接链接固定文件名，始终下载 Latest Release 中的版本：
-
-- `https://github.com/<owner>/<repo>/releases/latest/download/Quicktext_aarch64.dmg`
-- `https://github.com/<owner>/<repo>/releases/latest/download/Quicktext_x64_zh-CN.msi`
-
-改名会让这些链接失效（文件名定义在 `ci.yml` 的 `LATEST_ASSETS`）。GitHub 上的安装包与本机发布的使用同一更新服务器和更新公钥，装上后从更新服务器自动更新，所以每个版本都要同时发布到更新服务器（见下节），否则已安装的客户端收不到这一版。
-
-原先的手动过渡工作流 `release`（GitHub `updater-stable` 更新源）已删除；`updater-*` 这两个 Release 保持原样，不再更新。
-
-## 发布（本机脚本）
+用 GitHub Release 时不需要这一节（桥接版本除外）。
 
 先在 `release-notes/<版本>.txt` 写好给用户看的更新说明（纯文本，1–4000 字），或者用 `--notes` / `--notes-file` 传入。版本号仍用 `node scripts/version.mjs bump …` 修改。
 
