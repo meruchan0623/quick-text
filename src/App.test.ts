@@ -891,7 +891,15 @@ describe('设置 page', () => {
       '日志',
     ]);
     expect(page?.querySelector('.license')?.textContent).toBe(
-      'Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md',
+      'Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md · GitHub 项目',
+    );
+    // The backend opens the address it has built in; the page passes none.
+    await click(mounted, 'GitHub 项目');
+    expect(callsOf(backend, 'open_project_page')).toEqual([
+      expect.objectContaining({ command: 'open_project_page', args: {} }),
+    ]);
+    expect(container.querySelector('.status-text')?.textContent).toBe(
+      '已在浏览器中打开 GitHub 项目',
     );
     // Only the log is left of 运行状态与恢复.
     for (const removed of [

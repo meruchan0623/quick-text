@@ -936,6 +936,7 @@ export class MockBackend {
         : { level: 'info', until_ms: null },
     open_log_dir: () => null,
     open_data_dir: () => null,
+    open_project_page: () => null,
     self_test: () => ({
       passed: true,
       checks: ['raw_input', 'hook_heartbeat', 'foreground', 'clipboard'].map((name) => ({

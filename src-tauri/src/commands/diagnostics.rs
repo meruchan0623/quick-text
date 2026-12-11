@@ -18,6 +18,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
@@ -101,6 +102,16 @@ pub fn open_data_dir(data_dir: State<DataDir>) -> Result<(), CommandError> {
     open_dir(&data_dir.0, reveal)
 }
 
+/// The project's home page, opened by 「GitHub 项目」 in 设置. Fixed at build time: the webview only
+/// asks for it and never passes an address.
+pub const PROJECT_URL: &str = "https://github.com/meruchan0623/quick-text";
+
+/// Opens [`PROJECT_URL`] in the default browser. Only a failed launch is an error, `Io { op: open }`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_project_page() -> Result<(), CommandError> {
+    system_open(OsStr::new(PROJECT_URL)).map_err(|e| CommandError::io(IoOp::Open, None, &e))
+}
+
 /// Creates `dir` if it is missing and hands it to `open`; either failing is
 /// `Io { op: open }`.
 fn open_dir(dir: &Path, open: impl FnOnce(&Path) -> io::Result<()>) -> Result<(), CommandError> {
@@ -114,6 +125,12 @@ fn open_dir(dir: &Path, open: impl FnOnce(&Path) -> io::Result<()>) -> Result<()
 fn reveal(dir: &Path) -> io::Result<()> {
     // Explorer needs backslashes; collecting the components normalizes them.
     let dir: PathBuf = dir.components().collect();
+    system_open(dir.as_os_str())
+}
+
+/// Hands `target` (a folder or an `https://` address) to the system's default handler: the file
+/// manager or the browser.
+fn system_open(target: &OsStr) -> io::Result<()> {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -122,7 +139,7 @@ fn reveal(dir: &Path) -> io::Result<()> {
         "xdg-open"
     };
     let mut command = std::process::Command::new(program);
-    command.arg(&dir);
+    command.arg(target);
     spawn_detached(command)
 }
 
@@ -534,6 +551,13 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("quicker-open-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn project_url_is_a_plain_https_address() {
+        // Handed to `open` / `explorer` as one argument: nothing a shell or Explorer would reinterpret.
+        assert!(PROJECT_URL.starts_with("https://github.com/"));
+        assert!(!PROJECT_URL.contains(['?', '#', ' ', '"', '&', '^']));
     }
 
     #[test]

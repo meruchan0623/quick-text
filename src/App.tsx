@@ -637,6 +637,8 @@ export default function App({
       if (view !== null) show(view);
     });
   const openDataDir = () => run(() => call('open_data_dir'));
+  const openProjectPage = () =>
+    run(() => call('open_project_page'), '已在浏览器中打开 GitHub 项目');
   const platform: string | undefined = state?.platform ?? state?.engine_detail?.platform;
   // S-09: a 0.3 backend has no such setting and load_state leaves the field out; the toggle is hidden.
   const autoListen: boolean | null =
@@ -1483,7 +1485,10 @@ export default function App({
             ruleName={ruleName}
           />
           <p className="muted license">
-            Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md
+            Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md ·{' '}
+            <button type="button" className="link-button" onClick={() => void openProjectPage()}>
+              GitHub 项目
+            </button>
           </p>
         </section>
       )}

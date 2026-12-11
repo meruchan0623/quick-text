@@ -137,6 +137,7 @@ describe('mock backend commands', () => {
     expect(await invoke('explain_last_miss')).toMatchObject({ reason: 'dropped_busy' });
     expect(await invoke('export_diagnostics', { redaction: 'summary' })).toMatch(/\.zip$/);
     expect(await invoke('open_log_dir')).toBeNull();
+    expect(await invoke('open_project_page')).toBeNull();
     expect(await invoke('startup_problems')).toEqual([]);
     expect(await invoke('get_capabilities')).toContainEqual(
       expect.objectContaining({ id: 'keys', status: 'available', available: true }),

@@ -1132,6 +1132,15 @@ dd {
   margin-top: 32px;
   font-size: 12px;
 }
+.link-button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
 /* Capability status (principle 5, S-16): text always accompanies colour. */
 .capability-tag {
   display: inline-block;

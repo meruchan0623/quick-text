@@ -192,6 +192,7 @@ fn main() {
             commands::diagnostics::export_diagnostics,
             commands::diagnostics::open_log_dir,
             commands::diagnostics::open_data_dir,
+            commands::diagnostics::open_project_page,
             commands::diagnostics::log_frontend_error,
             commands::diagnostics::report_metric,
             commands::runtime::startup_problems,
