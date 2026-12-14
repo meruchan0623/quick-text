@@ -1,0 +1,6 @@
+{
+  "identifier": "update-toast",
+  "description": "Allow the update toast window to call its commands.",
+  "windows": ["update-toast"],
+  "permissions": ["core:default"]
+}

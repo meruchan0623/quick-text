@@ -18,6 +18,7 @@ mod startup;
 mod store;
 mod tray;
 mod update;
+mod update_toast;
 
 use app_state::{DataDir, Managed};
 use std::{path::PathBuf, sync::Arc};
@@ -216,6 +217,7 @@ fn main() {
             commands::update::check_update,
             commands::update::download_update,
             commands::update::install_update,
+            update_toast::dismiss_update_toast,
             #[cfg(feature = "fault-injection")]
             commands::engine::debug_inject_fault
         ])

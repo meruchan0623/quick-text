@@ -7,6 +7,6 @@ export default defineConfig({
   build: {
     target: 'es2022',
     // The main window and the beginner typing hint window (src-tauri/src/hint.rs).
-    rollupOptions: { input: { main: 'index.html', hint: 'hint.html' } },
+    rollupOptions: { input: { main: 'index.html', hint: 'hint.html', update: 'update.html' } },
   },
 });

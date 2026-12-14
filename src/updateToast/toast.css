@@ -1,0 +1,112 @@
+html,
+body.toast-body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+.toast-opaque body.toast-body {
+  background: var(--surface);
+}
+.toast {
+  position: relative;
+  height: 100%;
+  padding: 12px 14px 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent-bright);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: toast-in 0.22s ease-out;
+}
+.toast-opaque .toast {
+  border-radius: 0;
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.toast-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.toast-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+}
+.toast-title {
+  font-weight: 600;
+  color: var(--text);
+}
+.toast-text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.toast-close {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  min-height: 0;
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.toast-close:hover {
+  background: var(--surface-3);
+}
+.toast-actions {
+  margin-top: auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.toast-btn {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.toast-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.toast-btn.ghost {
+  background: transparent;
+  color: var(--text-secondary);
+  border-color: var(--border);
+}
+.toast-btn.ghost:hover:not(:disabled) {
+  background: var(--surface-3);
+}
+.toast-btn.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.toast-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.toast-btn:focus-visible,
+.toast-close:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}

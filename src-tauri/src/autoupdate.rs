@@ -10,7 +10,8 @@
 //!   binds the signature to the announced version, so an old signed package cannot be served as a
 //!   newer one.
 //! - 60 s after start, then every hour: check; a newer version is downloaded and verified in the
-//!   background. Then the tray gets 「重启以更新到 x.y.z」 at the top and a notification is shown.
+//!   background. Then the tray gets 「重启以更新到 x.y.z」 at the top and a small toast window
+//!   ([`crate::update_toast`]) appears at the bottom right of the screen.
 //!   Not restarting is fine too: quitting from the tray installs it (without restarting). Other
 //!   exits (shutdown, logoff) do not install, so an installer is never killed halfway.
 //! - The manual check in 设置 (`commands::update`) goes through the same check, download and
@@ -234,13 +235,16 @@ async fn check(app: &AppHandle) {
     if fetch(app, &state, candidate, |_, _| {}).await.is_err() {
         return;
     }
-    crate::tray::notify(
-        app,
-        "Quicktext 有新版本",
-        &format!(
-            "{target} 已下载。可在托盘菜单里重启更新；不重启的话，下次从托盘退出时会自动安装。"
-        ),
-    );
+    if let Err(e) = crate::update_toast::show(app, &target) {
+        tracing::warn!(event = "autoupdate.toast_failed", error = %e, "update toast not shown");
+        crate::tray::notify(
+            app,
+            "Quicktext 有新版本",
+            &format!(
+                "{target} 已下载。可在托盘菜单里重启更新；不重启的话，下次从托盘退出时会自动安装。"
+            ),
+        );
+    }
 }
 
 /// Downloads and verifies `candidate`, then offers it in the tray.
