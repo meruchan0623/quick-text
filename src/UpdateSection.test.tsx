@@ -117,7 +117,7 @@ describe('UpdateSection', () => {
     expect(mark()).toBe(false);
   });
 
-  it('shows a newer version with its date and server, downloads it with progress and installs', async () => {
+  it('shows a newer version with its date (never a test-server badge), downloads it with progress and installs', async () => {
     const latest = info('0.5.1', { source: 'test' });
     checkUpdate.mockResolvedValue(found('0.5.0', latest));
     let progress: ((p: UpdateProgress) => void) | null = null;
@@ -142,7 +142,7 @@ describe('UpdateSection', () => {
     await flush();
     const title = host.querySelector('.update-title')?.textContent ?? '';
     expect(title).toContain('发现新版本 v0.5.1');
-    expect(title).toContain('测试服');
+    expect(title).not.toContain('测试服');
     expect(title).toContain(releaseDate(latest.pub_date) ?? 'no date');
     expect(host.querySelector('.update-notes pre')?.textContent).toBe(latest.notes);
     expect(mark()).toBe(true);

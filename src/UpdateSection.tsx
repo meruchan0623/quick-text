@@ -274,9 +274,6 @@ export default function UpdateSection({ updates }: { updates: UpdateController }
           <div className="update-found" role="status">
             <div className="update-title">
               <strong>发现新版本 {withV(latest.version)}</strong>
-              {latest.source === 'test' && (
-                <span className="capability-tag experimental">测试服</span>
-              )}
               {date && <small className="muted">{date}</small>}
             </div>
             {latest.notes.trim() && (
