@@ -226,6 +226,13 @@ static READY: AtomicBool = AtomicBool::new(false);
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 static RECORD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static CLIPBOARD_TOKEN: AtomicU64 = AtomicU64::new(0);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_KEY_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    let epoch = MONO_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
 struct Buffer {
     value: String,
     focus: u64,
@@ -613,6 +620,7 @@ unsafe extern "C" fn tap(_: Id, kind: u32, event: Event, _: Id) -> Event {
         kind == 10
     };
     if matches!(kind, 10..=12) {
+        LAST_KEY_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
         if let Ok(mut physical) = PHYSICAL.get().unwrap().try_lock() {
             if down {
                 physical.insert(code);
@@ -1057,18 +1065,21 @@ pub fn start_engine(shared: Arc<Shared>) -> Result<(), String> {
         // engine run is written over at once.
         let mut blocked: Option<Option<&str>> = None;
         while !monitor.shutdown.load(Ordering::SeqCst) {
-            let (probed, timed_out) = probe_foreground();
-            let focus = tracker.observe(probed, timed_out);
-            if old != focus.id && !monitor.busy.load(Ordering::SeqCst) {
-                monitor.generation.fetch_add(1, Ordering::SeqCst);
-            }
-            if old != focus.id {
-                if let Ok(mut buffer) = BUFFER.get().unwrap().try_lock() {
-                    buffer.value.clear();
+            let paused = monitor.paused.load(Ordering::SeqCst);
+            if !paused {
+                let (probed, timed_out) = probe_foreground();
+                let focus = tracker.observe(probed, timed_out);
+                if old != focus.id && !monitor.busy.load(Ordering::SeqCst) {
+                    monitor.generation.fetch_add(1, Ordering::SeqCst);
                 }
+                if old != focus.id {
+                    if let Ok(mut buffer) = BUFFER.get().unwrap().try_lock() {
+                        buffer.value.clear();
+                    }
+                }
+                old = focus.id;
+                *ENVIRONMENT.get().unwrap().lock().unwrap() = focus;
             }
-            old = focus.id;
-            *ENVIRONMENT.get().unwrap().lock().unwrap() = focus;
             // Transient conditions hold detection through their own pause
             // reason, set and cleared as they come and go.
             let block = crate::macos_rules::platform_block(
@@ -1085,7 +1096,17 @@ pub fn start_engine(shared: Arc<Shared>) -> Result<(), String> {
                 crate::runtime::current().set_pause(PauseReasons::PLATFORM, block.is_some());
                 blocked = Some(block);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            let sleep_ms = if paused {
+                200
+            } else {
+                let idle_ms = now_ms().saturating_sub(LAST_KEY_ACTIVITY_MS.load(Ordering::Relaxed));
+                if idle_ms < 3_000 {
+                    50
+                } else {
+                    500
+                }
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
         crate::runtime::current().set_pause(PauseReasons::PLATFORM, false);
     });
@@ -2439,7 +2460,6 @@ pub fn execute(
         completed_steps: completed,
         side_effects: effects,
     };
-    *s.last.lock().unwrap() = Some(result.clone());
     Ok(result)
 }
 

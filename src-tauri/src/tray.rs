@@ -3,7 +3,7 @@
 //! the engine flags).
 use crate::{app_state::Managed, error::CommandError, events::Observer};
 use quicker_domain::Rule;
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 use quicker_platform::ExecutionResult;
 use quicker_platform::{
     health::{
@@ -194,21 +194,12 @@ pub struct TrayStatus {
     listening: Option<bool>,
     /// The rules (`Shared::config`) the run notifications look up.
     engine: Arc<Shared>,
-    /// Windows: run notifications follow history entries. Elsewhere the
-    /// engine records no history, so a polling thread does it and this
-    /// stays unused.
+    /// Run notifications follow history entries across all platforms.
     notices: HistoryNotices,
 }
 
 impl TrayStatus {
     pub fn new(handle: AppHandle, pause_item: MenuItem<Wry>, engine: Arc<Shared>) -> Self {
-        #[cfg(not(windows))]
-        LastNotifier {
-            handle: handle.clone(),
-            engine: Arc::clone(&engine),
-            seen: String::new(),
-        }
-        .spawn_polling();
         Self {
             handle,
             pause_item,
@@ -245,16 +236,13 @@ impl Observer for TrayStatus {
     /// Called for every history entry, before the `execution-result` rate
     /// limit, so a burst loses no notification.
     fn executed(&mut self, entry: &HistoryEntry) {
-        if !cfg!(windows) {
-            return;
-        }
         if let Some((title, body)) = self.notices.take(entry, &self.engine) {
             notify(&self.handle, title, &body);
         }
     }
 }
 
-/// Windows run notifications: one per history entry whose rule asks for it,
+/// Run notifications: one per history entry whose rule asks for it,
 /// built from the entry alone (rule id, outcome), each `seq` once. Never
 /// from `Shared::last`: a run queued behind another may be overwritten
 /// there before the bus sees its entry, and a run the executor fences
@@ -327,79 +315,6 @@ fn rule_notification(rule: &Rule, outcome: Outcome) -> Option<(&'static str, Str
     Some((title, body))
 }
 
-/// Notifies about the engine's last run result when its rule asks for it
-/// (macOS, unchanged from 0.3: unknown / cancelled / failed results of a
-/// rule with `notification.enabled`). Each result is notified once.
-#[cfg(not(windows))]
-struct LastNotifier {
-    handle: AppHandle,
-    engine: Arc<Shared>,
-    seen: String,
-}
-
-#[cfg(not(windows))]
-impl LastNotifier {
-    fn check(&mut self) {
-        let last = self
-            .engine
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(last) = last else {
-            return;
-        };
-        let stamp = format!("{}:{}", last.id, last.status);
-        if stamp == self.seen {
-            return;
-        }
-        self.seen = stamp;
-        let notification = {
-            let config = self
-                .engine
-                .config
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            run_notification(&last, &config.rules)
-        };
-        if let Some((title, body)) = notification {
-            notify(&self.handle, title, &body);
-        }
-    }
-
-    /// Without history events (macOS), the last result is polled as in 0.3.
-    /// 待实测 (macOS): run notifications.
-    fn spawn_polling(mut self) {
-        let spawned = std::thread::Builder::new()
-            .name("qt-tray-notify".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                self.check();
-            });
-        if let Err(e) = spawned {
-            tracing::warn!(event = "tray.notify_start_failed", error = %e, "run notifications off");
-        }
-    }
-}
-
-/// macOS: the title and body to show for `last`, if its rule (the id before
-/// the generation, `"{rule.id}:{generation}"`) has notifications enabled.
-/// Manual runs (`"run-{gen}"`) match no rule.
-#[cfg(any(not(windows), test))]
-fn run_notification(last: &ExecutionResult, rules: &[Rule]) -> Option<(&'static str, String)> {
-    let rule = rules.iter().find(|rule| {
-        last.id
-            .strip_prefix(rule.id.as_str())
-            .is_some_and(|rest| rest.starts_with(':'))
-    })?;
-    let outcome = match last.status.as_str() {
-        "unknown" => Outcome::Unknown,
-        "cancelled" => Outcome::Cancelled,
-        _ => Outcome::Failed,
-    };
-    rule_notification(rule, outcome)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,28 +344,61 @@ mod tests {
     }
 
     #[test]
-    fn run_notifications_follow_the_rule_of_the_result() {
-        let rules = [
+    fn succeeded_and_failed_outcomes_map_to_distinct_notifications() {
+        let engine = engine_with(vec![
             rule("a", true, ""),
-            rule("ab", true, "custom"),
+            rule("b", true, "custom"),
             rule("quiet", false, "x"),
-        ];
+        ]);
+        // Even if Shared::last holds a different status, HistoryNotices uses each entry's outcome.
+        *engine.last.lock().unwrap() = Some(result("a:1", "succeeded"));
+        let mut notices = HistoryNotices::default();
+
         assert_eq!(
-            run_notification(&result("a:3", "failed"), &rules),
-            Some(("动作执行失败", "请在文本指令管理中查看执行状态".into()))
+            notices.take(&entry(1, "a", Outcome::Succeeded, ReasonCode::Ok), &engine),
+            Some((SENT, "请在文本指令管理中查看执行状态".into()))
         );
-        // "ab:1" belongs to "ab", not to its prefix "a".
         assert_eq!(
-            run_notification(&result("ab:1", "unknown"), &rules),
-            Some(("输入已发送 · 目标结果未知", "custom".into()))
+            notices.take(&entry(2, "b", Outcome::Unknown, ReasonCode::Ok), &engine),
+            Some((SENT, "custom".into()))
         );
         assert_eq!(
-            run_notification(&result("ab:2", "cancelled"), &rules).map(|n| n.0),
+            notices.take(
+                &entry(3, "a", Outcome::Failed, ReasonCode::ClipboardBusy),
+                &engine
+            ),
+            Some((FAILED, "请在文本指令管理中查看执行状态".into()))
+        );
+        assert_eq!(
+            notices.take(&entry(4, "b", Outcome::Skipped, ReasonCode::Ok), &engine),
+            Some((FAILED, "custom".into()))
+        );
+        assert_eq!(
+            notices
+                .take(&entry(5, "b", Outcome::Cancelled, ReasonCode::Ok), &engine)
+                .map(|n| n.0),
             Some("动作已停止")
         );
-        assert_eq!(run_notification(&result("quiet:1", "failed"), &rules), None);
-        assert_eq!(run_notification(&result("run-4", "failed"), &rules), None);
-        assert_eq!(run_notification(&result("gone:1", "failed"), &rules), None);
+        assert_eq!(
+            notices
+                .take(
+                    &entry(6, "b", Outcome::DroppedBusy, ReasonCode::DroppedBusy),
+                    &engine
+                )
+                .map(|n| n.0),
+            Some("动作未执行 · 上一个动作仍在运行")
+        );
+        assert_eq!(
+            notices.take(
+                &entry(7, "quiet", Outcome::Succeeded, ReasonCode::Ok),
+                &engine
+            ),
+            None
+        );
+        assert_eq!(
+            notices.take(&entry(8, "quiet", Outcome::Failed, ReasonCode::Ok), &engine),
+            None
+        );
     }
 
     fn entry(seq: u64, rule_id: &str, outcome: Outcome, reason: ReasonCode) -> HistoryEntry {
