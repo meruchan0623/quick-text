@@ -128,6 +128,7 @@
 //! | `log.level_restore_failed` | warn | prefs unreadable at startup; default level |
 //! | `log.reload_failed` | error | the filter could not be swapped |
 //! | `log.expiry_thread_failed` | error | the expiry thread did not start |
+//! | `macos.focus_changed` | debug | macOS foreground focus identity changed; `bundle_id`, `focus_known`, `degraded`, `blocked_secure`, `timed_out` (never window titles or typed text) |
 //! | `permissions.marker_failed` | warn | the marker that the privacy pane was opened once could not be written; error |
 //! | `permissions.requested` | info | macOS launch with a permission missing, or 「去授权」 (`source` = `ui`): the system prompts for the missing ones were shown; whether all are now `granted` |
 //! | `permissions.settings_failed` | warn | System Settings could not be opened at the privacy pane at launch; error |

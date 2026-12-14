@@ -192,17 +192,23 @@ unsafe fn attribute_or_timeout(element: CF, name: &str, timed_out: &mut bool) ->
     (status == 0 && !value.is_null()).then_some(value)
 }
 static ACCESSIBILITY_ASKED: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
-/// Electron apps (Slack, VS Code, Notion…) build their Accessibility tree only
-/// when asked through `AXManualAccessibility`; without it their focused input
-/// is never found and nothing expands there. Asked once per process; other
-/// apps ignore the attribute.
+/// Electron apps (Slack, VS Code, Notion…) expose their Accessibility tree via
+/// `AXManualAccessibility`, while Chromium browsers (Chrome, Edge, Arc, Brave…)
+/// require `AXEnhancedUserInterface`. Asked once per process; other apps ignore
+/// unsupported attributes.
 unsafe fn request_accessibility(app: CF, pid: i32) {
     let asked = ACCESSIBILITY_ASKED.get_or_init(Default::default);
     if !asked.lock().unwrap().insert(pid) {
         return;
     }
-    let name = StringRef::new("AXManualAccessibility");
-    if AXUIElementSetAttributeValue(app, name.0, kCFBooleanTrue) == AX_CANNOT_COMPLETE {
+    let mut timed_out = false;
+    for attr in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+        let name = StringRef::new(attr);
+        if AXUIElementSetAttributeValue(app, name.0, kCFBooleanTrue) == AX_CANNOT_COMPLETE {
+            timed_out = true;
+        }
+    }
+    if timed_out {
         asked.lock().unwrap().remove(&pid);
     }
 }
@@ -228,10 +234,38 @@ static RECORD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static CLIPBOARD_TOKEN: AtomicU64 = AtomicU64::new(0);
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_KEY_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static MONITOR_WAKE: OnceLock<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)> = OnceLock::new();
 
 fn now_ms() -> u64 {
     let epoch = MONO_EPOCH.get_or_init(Instant::now);
     epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn monitor_wake() -> &'static (mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>) {
+    MONITOR_WAKE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (tx, Mutex::new(rx))
+    })
+}
+
+/// Non-blocking wake-up for the foreground monitor thread (called from the
+/// event tap on activity after idle / mouse clicks / Cmd release / unknown
+/// focus, and from `Runtime` when unpausing). Refreshes `LAST_KEY_ACTIVITY_MS`
+/// so window switches keep the active 50 ms polling cadence instead of falling
+/// back to 500 ms idle sleep.
+pub(crate) fn wake_monitor() {
+    LAST_KEY_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+    let _ = monitor_wake().0.try_send(());
+}
+
+fn drain_monitor_wake() {
+    let rx = monitor_wake().1.lock().unwrap_or_else(|e| e.into_inner());
+    while rx.try_recv().is_ok() {}
+}
+
+fn wait_monitor(timeout: Duration) {
+    let rx = monitor_wake().1.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = rx.recv_timeout(timeout);
 }
 struct Buffer {
     value: String,
@@ -399,7 +433,7 @@ pub fn capture_selection() -> Result<String, String> {
         if app.is_null() {
             return Err("Accessibility application is unavailable".into());
         }
-        AXUIElementSetMessagingTimeout(app, 0.02);
+        AXUIElementSetMessagingTimeout(app, 0.1);
         let selected = if let Some(element) = attribute(app, "AXFocusedUIElement") {
             let selected = attribute(element, "AXSelectedText").map(|value| {
                 let selected = string(value);
@@ -421,28 +455,43 @@ pub fn capture_selection() -> Result<String, String> {
     }
     Ok(result)
 }
-pub fn foreground() -> Foreground {
-    probe_foreground().0
+#[derive(Clone, Debug)]
+struct ProbedForeground {
+    focus: Foreground,
+    timed_out: bool,
+    degraded: bool,
+    blocked_secure: bool,
 }
-/// The foreground, and whether an Accessibility read timed out: the focused
-/// control is then unknown (`id` 0) only because the app was busy.
-fn probe_foreground() -> (Foreground, bool) {
+
+pub fn foreground() -> Foreground {
+    probe_foreground_detail().focus
+}
+
+/// Probes the frontmost application and its optional Accessibility focus.
+/// Uses a veto model (matching Windows): blocks self, untrusted Accessibility,
+/// and explicit `AXSecureTextField` controls, while degrading gracefully to
+/// window/process identity when Chromium/Electron/terminal apps do not expose
+/// an `AXFocusedUIElement` or when Accessibility times out.
+fn probe_foreground_detail() -> ProbedForeground {
     let mut timed_out = false;
-    let focus = unsafe {
+    let self_pid = std::process::id() as i32;
+    unsafe {
         let _pool = Pool::new();
         let workspace = msg!(class("NSWorkspace"), "sharedWorkspace" => Id);
         let application = msg!(workspace, "frontmostApplication" => Id);
         if application.is_null() {
-            return (
-                Foreground {
+            return ProbedForeground {
+                focus: Foreground {
                     platform: "macos".into(),
                     bundle_id: String::new(),
                     id: 0,
                     process: String::new(),
                     title: String::new(),
                 },
-                false,
-            );
+                timed_out: false,
+                degraded: false,
+                blocked_secure: false,
+            };
         }
         let pid = msg!(application, "processIdentifier" => i32);
         let bundle = string(msg!(application, "bundleIdentifier" => CF));
@@ -453,40 +502,64 @@ fn probe_foreground() -> (Foreground, bool) {
             process: bundle,
             title: String::new(),
         };
-        if pid == std::process::id() as i32 || !AXIsProcessTrusted() {
-            return (focus, false);
+        let trusted = AXIsProcessTrusted();
+        if pid <= 0 || pid == self_pid || !trusted {
+            return ProbedForeground {
+                focus,
+                timed_out: false,
+                degraded: false,
+                blocked_secure: false,
+            };
         }
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
-            return (focus, false);
+            let resolved =
+                crate::macos_rules::resolve_foreground_id(pid, self_pid, trusted, None, None);
+            focus.id = resolved.id;
+            return ProbedForeground {
+                focus,
+                timed_out: false,
+                degraded: resolved.degraded,
+                blocked_secure: resolved.blocked_secure,
+            };
         }
-        AXUIElementSetMessagingTimeout(app, 0.02);
+        AXUIElementSetMessagingTimeout(app, 0.1);
         request_accessibility(app, pid);
         let window = attribute_or_timeout(app, "AXFocusedWindow", &mut timed_out);
         let element = attribute_or_timeout(app, "AXFocusedUIElement", &mut timed_out);
-        if let (Some(window), Some(element)) = (window, element) {
-            let subrole = attribute_or_timeout(element, "AXSubrole", &mut timed_out);
-            let secure = subrole
-                .map(|v| {
-                    let secure = string(v) == "AXSecureTextField";
-                    CFRelease(v);
-                    secure
-                })
-                .unwrap_or(false);
-            let editable_role = attribute_or_timeout(element, "AXRole", &mut timed_out)
-                .map(|role| {
-                    let allowed = matches!(string(role).as_str(), "AXTextArea" | "AXTextField");
-                    CFRelease(role);
-                    allowed
-                })
-                .unwrap_or(false);
-            if !secure && editable_role {
-                focus.id = (pid as u64).wrapping_mul(0x9e3779b97f4a7c15)
-                    ^ (CFHash(window) as u64).rotate_left(19)
-                    ^ CFHash(element) as u64;
+        let window_hash = window.map(|w| CFHash(w) as u64);
+        let (role_str, subrole_str) = if let Some(element) = element {
+            let subrole = attribute_or_timeout(element, "AXSubrole", &mut timed_out).map(|v| {
+                let s = string(v);
+                CFRelease(v);
+                s
+            });
+            let role = attribute_or_timeout(element, "AXRole", &mut timed_out).map(|v| {
+                let s = string(v);
+                CFRelease(v);
+                s
+            });
+            (role, subrole)
+        } else {
+            (None, None)
+        };
+        let element_info = element.map(|_| crate::macos_rules::AxElementInfo {
+            role: role_str.as_deref(),
+            subrole: subrole_str.as_deref(),
+        });
+        let resolved = crate::macos_rules::resolve_foreground_id(
+            pid,
+            self_pid,
+            trusted,
+            window_hash,
+            element_info,
+        );
+        focus.id = resolved.id;
+        if focus.id != 0 {
+            if let Some(window) = window {
                 if let Some(title) = attribute(window, "AXTitle") {
                     focus.title = string(title);
-                    CFRelease(title)
+                    CFRelease(title);
                 }
             }
         }
@@ -497,20 +570,30 @@ fn probe_foreground() -> (Foreground, bool) {
             CFRelease(element);
         }
         CFRelease(app);
-        focus
-    };
-    (focus, timed_out)
+        ProbedForeground {
+            focus,
+            timed_out,
+            degraded: resolved.degraded,
+            blocked_secure: resolved.blocked_secure,
+        }
+    }
 }
+
 /// [`foreground`] for the checks before sending input: a read that timed out
-/// is tried again a few times, so a target busy with the keys just sent does
-/// not stop the run as a focus change.
-fn verified_foreground() -> Foreground {
+/// (and degraded or differed from `expected`) is tried again a few times, so a
+/// target busy with the keys just sent does not stop the run as a focus change.
+fn verified_foreground(expected: Option<&Foreground>) -> ProbedForeground {
     let mut attempt = 0;
     loop {
-        let (focus, timed_out) = probe_foreground();
+        let probed = probe_foreground_detail();
         attempt += 1;
-        if !timed_out || focus.id != 0 || attempt >= 5 {
-            return focus;
+        let retry_for_timeout = probed.timed_out
+            && !probed.blocked_secure
+            && (probed.focus.id == 0
+                || probed.degraded
+                || expected.is_some_and(|e| probed.focus.id != e.id));
+        if !retry_for_timeout || attempt >= 5 {
+            return probed;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -596,16 +679,17 @@ unsafe extern "C" fn tap(_: Id, kind: u32, event: Event, _: Id) -> Event {
         }
         return event;
     }
-    if CGEventGetIntegerValueField(event, 42) == MARK {
-        return event;
-    }
-    // Hardware-originated events have no user process source. Foreign injection
-    // invalidates pending work and must not create matches or recorded macros.
-    if CGEventGetIntegerValueField(event, 41) > 0 {
-        shared.generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut buffer) = BUFFER.get().unwrap().try_lock() {
-            buffer.value.clear();
-        }
+    // Ignore our own synthesized events (tagged with MARK or originating from
+    // our own PID) to prevent feedback loops, while allowing external input
+    // sources such as remote desktop servers, key remappers, and IME helpers.
+    let user_data = CGEventGetIntegerValueField(event, 42);
+    let source_pid = CGEventGetIntegerValueField(event, 41);
+    if crate::macos_rules::is_own_injected_event(
+        user_data,
+        MARK,
+        source_pid,
+        std::process::id() as i64,
+    ) {
         return event;
     }
     let Ok(mut buffer) = BUFFER.get().unwrap().try_lock() else {
@@ -620,7 +704,11 @@ unsafe extern "C" fn tap(_: Id, kind: u32, event: Event, _: Id) -> Event {
         kind == 10
     };
     if matches!(kind, 10..=12) {
-        LAST_KEY_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+        let now = now_ms();
+        let prev = LAST_KEY_ACTIVITY_MS.swap(now, Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 1_000 {
+            wake_monitor();
+        }
         if let Ok(mut physical) = PHYSICAL.get().unwrap().try_lock() {
             if down {
                 physical.insert(code);
@@ -708,6 +796,7 @@ unsafe extern "C" fn tap(_: Id, kind: u32, event: Event, _: Id) -> Event {
         if let Ok(mut buttons) = BUTTONS.get().unwrap().try_lock() {
             if matches!(kind, 1 | 3 | 25) {
                 buttons.insert(b);
+                wake_monitor();
             } else if matches!(kind, 2 | 4 | 26) {
                 buttons.remove(&b);
             }
@@ -805,8 +894,12 @@ unsafe extern "C" fn tap(_: Id, kind: u32, event: Event, _: Id) -> Event {
     }
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     // Control, Option and Cmd alone keep the buffer too (`KeyEdit::Neutral`);
-    // the next key typed with one of them held resets it.
+    // the next key typed with one of them held resets it. Releasing Cmd (e.g.
+    // after Cmd+Tab window switch) wakes the foreground monitor immediately.
     if kind == 12 {
+        if !down && matches!(code, 54 | 55) {
+            wake_monitor();
+        }
         return event;
     }
     let Ok(env) = ENVIRONMENT.get().unwrap().try_lock() else {
@@ -814,7 +907,12 @@ unsafe extern "C" fn tap(_: Id, kind: u32, event: Event, _: Id) -> Event {
         crate::hint::clear();
         return event;
     };
-    if shared.paused.load(Ordering::SeqCst) || shared.busy.load(Ordering::SeqCst) || env.id == 0 {
+    let paused = shared.paused.load(Ordering::SeqCst);
+    let busy = shared.busy.load(Ordering::SeqCst);
+    if paused || busy || env.id == 0 {
+        if !paused && !busy && env.id == 0 {
+            wake_monitor();
+        }
         buffer.value.clear();
         crate::hint::clear();
         return event;
@@ -1065,14 +1163,28 @@ pub fn start_engine(shared: Arc<Shared>) -> Result<(), String> {
         // engine run is written over at once.
         let mut blocked: Option<Option<&str>> = None;
         while !monitor.shutdown.load(Ordering::SeqCst) {
+            drain_monitor_wake();
             let paused = monitor.paused.load(Ordering::SeqCst);
             if !paused {
-                let (probed, timed_out) = probe_foreground();
-                let focus = tracker.observe(probed, timed_out);
+                let probed = probe_foreground_detail();
+                let focus = tracker.observe_resolved(
+                    probed.focus,
+                    probed.timed_out,
+                    probed.degraded,
+                    probed.blocked_secure,
+                );
                 if old != focus.id && !monitor.busy.load(Ordering::SeqCst) {
                     monitor.generation.fetch_add(1, Ordering::SeqCst);
                 }
                 if old != focus.id {
+                    tracing::debug!(
+                        event = "macos.focus_changed",
+                        bundle_id = %focus.bundle_id,
+                        focus_known = focus.id != 0,
+                        degraded = probed.degraded,
+                        blocked_secure = probed.blocked_secure,
+                        timed_out = probed.timed_out,
+                    );
                     if let Ok(mut buffer) = BUFFER.get().unwrap().try_lock() {
                         buffer.value.clear();
                     }
@@ -1106,7 +1218,7 @@ pub fn start_engine(shared: Arc<Shared>) -> Result<(), String> {
                     500
                 }
             };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            wait_monitor(Duration::from_millis(sleep_ms));
         }
         crate::runtime::current().set_pause(PauseReasons::PLATFORM, false);
     });
@@ -2030,8 +2142,17 @@ fn guarded(s: &Shared, target: &Foreground, generation: u64, revision: u64) -> R
     if s.config.lock().unwrap().revision != revision {
         return Err("Active revision changed; execution stopped".into());
     }
-    let now = verified_foreground();
-    if target.id == 0 || now.id != target.id {
+    let now = verified_foreground(Some(target));
+    let degraded_same_app = now.timed_out
+        && now.degraded
+        && !now.blocked_secure
+        && !now.focus.process.is_empty()
+        && now.focus.process == target.process;
+    if target.id == 0
+        || now.focus.id == 0
+        || now.blocked_secure
+        || (now.focus.id != target.id && !degraded_same_app)
+    {
         return Err("Focused application/window/control changed or cannot be verified".into());
     }
     // The trigger's last character may be typed with Shift still held: give
@@ -2148,7 +2269,7 @@ pub fn execute(
                 break;
             }
             if let TargetPolicy::Declared { process } = &step.target {
-                let next = verified_foreground();
+                let next = verified_foreground(None).focus;
                 if next.id == 0 || next.process != *process {
                     failure =
                         Some("Declared bundle id is not the current foreground application".into());
@@ -2538,5 +2659,33 @@ mod running_apps_tests {
                 app.id
             );
         }
+    }
+
+    #[test]
+    fn wake_monitor_interrupts_idle_wait_and_never_loses_prior_wakeup() {
+        super::drain_monitor_wake();
+        // Calling wake_monitor before wait_monitor must not lose the wake-up.
+        super::wake_monitor();
+        let before_wait = std::time::Instant::now();
+        super::wait_monitor(std::time::Duration::from_secs(5));
+        assert!(
+            before_wait.elapsed() < std::time::Duration::from_millis(200),
+            "prior wake_monitor was lost: {:?}",
+            before_wait.elapsed()
+        );
+
+        // Calling wake_monitor while wait_monitor is sleeping wakes promptly.
+        let started = std::time::Instant::now();
+        let waiter = std::thread::spawn(|| {
+            super::wait_monitor(std::time::Duration::from_secs(5));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        super::wake_monitor();
+        waiter.join().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "monitor wait did not wake promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

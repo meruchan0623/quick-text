@@ -608,6 +608,10 @@ impl Runtime {
                 .is_ok()
             {
                 pause.written = Some(want);
+                #[cfg(target_os = "macos")]
+                if current && !want {
+                    crate::macos::wake_monitor();
+                }
                 return;
             }
         }

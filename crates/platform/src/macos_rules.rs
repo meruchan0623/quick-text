@@ -99,17 +99,97 @@ pub(crate) fn released_within(wait: Duration, mut held: impl FnMut() -> bool) ->
     true
 }
 
+/// Whether a Quartz event was synthesized by this process and must be ignored
+/// to prevent feedback loops. Events carrying our own `MARK` in
+/// `kCGEventSourceUserData` (field 42) or originating from our own PID in
+/// `kCGEventSourceUnixProcessID` (field 41) are ignored; events from other
+/// processes (such as remote desktop servers, key remappers, or IME helpers)
+/// are allowed through.
+pub(crate) const fn is_own_injected_event(
+    user_data: i64,
+    mark: i64,
+    source_pid: i64,
+    self_pid: i64,
+) -> bool {
+    user_data == mark || (source_pid > 0 && source_pid == self_pid)
+}
+
+/// Accessibility metadata read from `AXFocusedUIElement`, when the frontmost
+/// application exposes one. Used only for negative veto checks (e.g.
+/// `AXSecureTextField`); never mixed into the focus identity so transient
+/// element churn from IME candidate windows does not clear the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AxElementInfo<'a> {
+    pub(crate) role: Option<&'a str>,
+    pub(crate) subrole: Option<&'a str>,
+}
+
+/// Outcome of resolving a macOS foreground focus identity from `NSWorkspace`
+/// plus optional Accessibility attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedFocus {
+    /// Non-zero stable focus identity when expansion is allowed; `0` when
+    /// blocked (self process, missing Accessibility trust, or secure field).
+    pub(crate) id: u64,
+    /// True when full window+element Accessibility metadata was unavailable
+    /// (e.g. Chromium/Electron returning `kAXErrorNoValue` or timing out) and
+    /// `id` fell back to a coarser `pid`/`window` identity.
+    pub(crate) degraded: bool,
+    /// True when the focused control is explicitly a password/secure field.
+    pub(crate) blocked_secure: bool,
+}
+
+/// Resolves a macOS foreground focus identity using a veto model (matching
+/// Windows): block self, untrusted Accessibility, and explicit secure text
+/// fields (`AXSecureTextField`), while degrading gracefully to window/process
+/// identity when Chromium/Electron/terminal apps do not expose an
+/// `AXTextArea`/`AXTextField` element.
+pub(crate) fn resolve_foreground_id(
+    pid: i32,
+    self_pid: i32,
+    trusted: bool,
+    window_hash: Option<u64>,
+    element: Option<AxElementInfo<'_>>,
+) -> ResolvedFocus {
+    if pid <= 0 || pid == self_pid || !trusted {
+        return ResolvedFocus {
+            id: 0,
+            degraded: false,
+            blocked_secure: false,
+        };
+    }
+    if let Some(elem) = element {
+        if elem.subrole == Some("AXSecureTextField") || elem.role == Some("AXSecureTextField") {
+            return ResolvedFocus {
+                id: 0,
+                degraded: false,
+                blocked_secure: true,
+            };
+        }
+    }
+    let pid_mix = (pid as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let (raw_id, degraded) = match (window_hash, element) {
+        (Some(win), Some(_)) => (pid_mix ^ win.rotate_left(19), false),
+        (Some(win), None) => (pid_mix ^ win.rotate_left(19), true),
+        (None, Some(_)) | (None, None) => (pid_mix ^ 0xbf58476d1ce4e5b9, true),
+    };
+    ResolvedFocus {
+        id: if raw_id == 0 { 1 } else { raw_id },
+        degraded,
+        blocked_secure: false,
+    }
+}
+
 /// Consecutive Accessibility timeouts the monitor rides out with the last
 /// known focus (about half a second of polling).
 const FOCUS_TIMEOUT_GRACE: u32 = 10;
 
 /// The focus the monitor publishes. An app busy with the keys just typed can
-/// miss the 20 ms Accessibility timeout; read as "no editable control", that
-/// would clear the buffer mid-word and stop pending work. While the same app
-/// stays in front, a timed-out read keeps the last known control, for at
-/// most [`FOCUS_TIMEOUT_GRACE`] reads in a row. The checks before sending
-/// input never use this: they read the focus again ([`crate::macos`]
-/// `verified_foreground`).
+/// miss the Accessibility timeout; read as "no control" or a coarser fallback,
+/// that would clear the buffer mid-word and stop pending work. While the same
+/// app stays in front (and is not a secure field), a timed-out read keeps the
+/// last known control, for at most [`FOCUS_TIMEOUT_GRACE`] reads in a row.
+/// The checks before sending input read the focus again (`verified_foreground`).
 #[derive(Debug, Default)]
 pub(crate) struct FocusTracker {
     last: Option<crate::Foreground>,
@@ -118,14 +198,35 @@ pub(crate) struct FocusTracker {
 
 impl FocusTracker {
     /// The focus to publish for one read: `probed`, unless it timed out.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn observe(
         &mut self,
         probed: crate::Foreground,
         timed_out: bool,
     ) -> crate::Foreground {
+        self.observe_resolved(probed, timed_out, false, false)
+    }
+
+    /// [`observe`] with explicit degraded/secure metadata from
+    /// [`resolve_foreground_id`]: a secure field always takes effect at once
+    /// (never rides out with the previous focus), while a timed-out degraded
+    /// read for the same app keeps the last known fine-grained focus for up to
+    /// [`FOCUS_TIMEOUT_GRACE`] ticks.
+    pub(crate) fn observe_resolved(
+        &mut self,
+        probed: crate::Foreground,
+        timed_out: bool,
+        degraded: bool,
+        blocked_secure: bool,
+    ) -> crate::Foreground {
+        if blocked_secure {
+            self.misses = 0;
+            self.last = Some(probed.clone());
+            return probed;
+        }
         if let Some(last) = &self.last {
             if timed_out
-                && probed.id == 0
+                && (probed.id == 0 || degraded)
                 && last.id != 0
                 && last.process == probed.process
                 && self.misses < FOCUS_TIMEOUT_GRACE
@@ -368,6 +469,287 @@ mod tests {
         for _ in 0..FOCUS_TIMEOUT_GRACE {
             assert_eq!(tracker.observe(focus("com.a", 0), true).id, 9);
         }
+        // A timed-out degraded read keeps the fine-grained focus, while a
+        // secure field always blocks immediately.
+        tracker.observe_resolved(focus("com.a", 42), false, false, false);
+        assert_eq!(
+            tracker
+                .observe_resolved(focus("com.a", 99), true, true, false)
+                .id,
+            42
+        );
+        assert_eq!(
+            tracker
+                .observe_resolved(focus("com.a", 0), true, false, true)
+                .id,
+            0
+        );
+    }
+
+    #[test]
+    fn own_injected_events_are_ignored_while_external_tools_pass_through() {
+        const MARK: i64 = 0x51545854;
+        let self_pid = 26806;
+        // Hardware keyboard event: user_data=0, source_pid=0 -> allowed.
+        assert!(!is_own_injected_event(0, MARK, 0, self_pid));
+        // Remote desktop (e.g. UURemoteServer PID 811) / remapper -> allowed.
+        assert!(!is_own_injected_event(0, MARK, 811, self_pid));
+        // Our own event tagged with MARK -> ignored.
+        assert!(is_own_injected_event(MARK, MARK, 0, self_pid));
+        assert!(is_own_injected_event(MARK, MARK, self_pid, self_pid));
+        // Our own event even without MARK -> ignored by self_pid.
+        assert!(is_own_injected_event(0, MARK, self_pid, self_pid));
+    }
+
+    #[test]
+    fn foreground_id_vetoes_self_untrusted_and_secure_while_degrading_for_chromium_and_electron() {
+        let self_pid = 1000;
+        // Self process and untrusted Accessibility are always blocked.
+        assert_eq!(
+            resolve_foreground_id(self_pid, self_pid, true, Some(10), None),
+            ResolvedFocus {
+                id: 0,
+                degraded: false,
+                blocked_secure: false,
+            }
+        );
+        assert_eq!(
+            resolve_foreground_id(2000, self_pid, false, Some(10), None),
+            ResolvedFocus {
+                id: 0,
+                degraded: false,
+                blocked_secure: false,
+            }
+        );
+        // Explicit secure text fields (password inputs) are vetoed.
+        for (role, subrole) in [
+            (Some("AXTextField"), Some("AXSecureTextField")),
+            (Some("AXSecureTextField"), None),
+        ] {
+            let blocked = resolve_foreground_id(
+                2000,
+                self_pid,
+                true,
+                Some(10),
+                Some(AxElementInfo { role, subrole }),
+            );
+            assert_eq!(blocked.id, 0);
+            assert!(blocked.blocked_secure);
+        }
+        // Native Cocoa AXTextArea / AXTextField produces full non-degraded id.
+        let native = resolve_foreground_id(
+            2000,
+            self_pid,
+            true,
+            Some(10),
+            Some(AxElementInfo {
+                role: Some("AXTextArea"),
+                subrole: None,
+            }),
+        );
+        assert_ne!(native.id, 0);
+        assert!(!native.degraded);
+        assert!(!native.blocked_secure);
+        // Non-TextField AX roles (AXGroup / AXWebArea / AXComboBox) are allowed.
+        for role in ["AXGroup", "AXWebArea", "AXComboBox", "AXSearchField"] {
+            let non_text = resolve_foreground_id(
+                2000,
+                self_pid,
+                true,
+                Some(10),
+                Some(AxElementInfo {
+                    role: Some(role),
+                    subrole: None,
+                }),
+            );
+            assert_ne!(non_text.id, 0, "{role}");
+            assert!(!non_text.degraded, "{role}");
+            assert!(!non_text.blocked_secure, "{role}");
+        }
+        // Chromium/Electron with window but missing AXFocusedUIElement (-25212) degrades cleanly.
+        let edge = resolve_foreground_id(1552, self_pid, true, Some(0xabc), None);
+        assert_ne!(edge.id, 0);
+        assert!(edge.degraded);
+        assert!(!edge.blocked_secure);
+        // Missing both window and element (e.g. initial timeout) still degrades to a stable pid id.
+        let busy = resolve_foreground_id(47661, self_pid, true, None, None);
+        assert_ne!(busy.id, 0);
+        assert!(busy.degraded);
+        assert!(!busy.blocked_secure);
+        // Different windows of the same app produce distinct focus ids.
+        let edge_other = resolve_foreground_id(1552, self_pid, true, Some(0xdef), None);
+        assert_ne!(edge.id, edge_other.id);
+    }
+
+    #[test]
+    fn window_focus_id_is_stable_across_element_churn_but_changes_on_window_app_or_secure() {
+        let self_pid = 1000;
+        let elem_a = Some(AxElementInfo {
+            role: Some("AXTextArea"),
+            subrole: None,
+        });
+        let elem_b = Some(AxElementInfo {
+            role: Some("AXWebArea"),
+            subrole: None,
+        });
+        let base = resolve_foreground_id(2000, self_pid, true, Some(0x10), elem_a);
+        let switched_elem = resolve_foreground_id(2000, self_pid, true, Some(0x10), elem_b);
+        let missing_elem = resolve_foreground_id(2000, self_pid, true, Some(0x10), None);
+        assert_ne!(base.id, 0);
+        assert_eq!(base.id, switched_elem.id);
+        assert_eq!(base.id, missing_elem.id);
+
+        // Without a window hash, element churn also keeps the same pid-level fallback id.
+        let pid_only_with_elem = resolve_foreground_id(2000, self_pid, true, None, elem_a);
+        let pid_only_no_elem = resolve_foreground_id(2000, self_pid, true, None, None);
+        assert_ne!(pid_only_with_elem.id, 0);
+        assert_eq!(pid_only_with_elem.id, pid_only_no_elem.id);
+
+        // Switching window, switching app, or entering a secure field still changes/blocks focus.
+        let other_window = resolve_foreground_id(2000, self_pid, true, Some(0x20), elem_a);
+        let other_app = resolve_foreground_id(3000, self_pid, true, Some(0x10), elem_a);
+        let secure = resolve_foreground_id(
+            2000,
+            self_pid,
+            true,
+            Some(0x10),
+            Some(AxElementInfo {
+                role: Some("AXTextField"),
+                subrole: Some("AXSecureTextField"),
+            }),
+        );
+        assert_ne!(base.id, other_window.id);
+        assert_ne!(base.id, other_app.id);
+        assert_eq!(secure.id, 0);
+        assert!(secure.blocked_secure);
+    }
+
+    #[test]
+    fn semicolon_and_fullwidth_semicolon_trigger_with_exact_backspace_erase_and_swallow() {
+        use quicker_domain::{
+            apply_key_edit, compile_config, match_typed, typed_terminator, Action, Config,
+            ContentSource, ForegroundContext, ImeErasure, MatchKind, MatchSpec, OutputMethod,
+            Platform, Rule, Terminator, TriggerMode,
+        };
+
+        let mut config = Config::default();
+        config.rules.push(Rule {
+            id: "semi".into(),
+            enabled: true,
+            match_spec: MatchSpec {
+                kind: MatchKind::Literal,
+                value: "hi".into(),
+            },
+            trigger_mode: TriggerMode::Terminator,
+            terminator: Some(Terminator {
+                keys: vec!["semicolon".into()],
+                consume: true,
+            }),
+            // macOS always erases with Backspace and ignores ime_erasure.
+            ime_erasure: Some(ImeErasure::Escape),
+            action: Action::Text {
+                method: OutputMethod::Paste,
+                source: ContentSource::inline("hello"),
+            },
+            ..Rule::default()
+        });
+        config.rules.push(Rule {
+            id: "space_only".into(),
+            enabled: true,
+            match_spec: MatchSpec {
+                kind: MatchKind::Literal,
+                value: "sp".into(),
+            },
+            trigger_mode: TriggerMode::Terminator,
+            terminator: Some(Terminator {
+                keys: vec!["space".into()],
+                consume: true,
+            }),
+            action: Action::Text {
+                method: OutputMethod::Paste,
+                source: ContentSource::inline("spaced"),
+            },
+            ..Rule::default()
+        });
+        let compiled = compile_config(&config).unwrap();
+        let ctx = ForegroundContext {
+            platform: Platform::Macos,
+            process: "com.tencent.xinWeChat".into(),
+            bundle_id: "com.tencent.xinWeChat".into(),
+        };
+
+        let type_seq = |keys: &[(u16, &str)]| {
+            let mut buffer = String::new();
+            let mut last = None;
+            for &(code, text) in keys {
+                let edit = key_edit(key_class(code), Some(text.to_string()), false);
+                let previous = typed_terminator(&edit).map(|key| (buffer.clone(), key));
+                apply_key_edit(&mut buffer, &edit);
+                last = match_typed(
+                    &compiled,
+                    &buffer,
+                    previous.as_ref().map(|(text, key)| (text.as_str(), *key)),
+                    &ctx,
+                );
+            }
+            last
+        };
+
+        // ASCII ';' and WeChat IME fullwidth '；' both match, swallow terminator, and erase 2 chars.
+        for term in [";", "；"] {
+            let (matched, swallowed_term) =
+                type_seq(&[(4, "h"), (34, "i"), (41, term)]).expect("semicolon rule should match");
+            assert_eq!(matched.rule_id, "semi");
+            assert_eq!(matched.erase_chars, 2);
+            assert_eq!(swallowed_term, Some("semicolon"));
+        }
+
+        // Unmatched input with fullwidth '；' passes through (None).
+        assert!(type_seq(&[(0, "a"), (11, "b"), (41, "；")]).is_none());
+        // Space-only rule does not misfire on fullwidth '；'.
+        assert!(type_seq(&[(1, "s"), (35, "p"), (41, "；")]).is_none());
+    }
+
+    #[test]
+    fn degraded_chromium_focus_matches_normally_and_still_respects_blacklist() {
+        use quicker_domain::{
+            compile_config, match_typed, Action, Config, ContentSource, ForegroundContext,
+            MatchKind, MatchSpec, OutputMethod, Platform, Rule, TriggerMode,
+        };
+        let resolved = resolve_foreground_id(1552, 1000, true, Some(0xabc), None);
+        assert_ne!(resolved.id, 0);
+        assert!(resolved.degraded);
+
+        let mut config = Config::default();
+        config.rules.push(Rule {
+            id: "r1".into(),
+            enabled: true,
+            match_spec: MatchSpec {
+                kind: MatchKind::Literal,
+                value: "vst".into(),
+            },
+            trigger_mode: TriggerMode::Immediate,
+            action: Action::Text {
+                method: OutputMethod::Paste,
+                source: ContentSource::inline("expanded"),
+            },
+            ..Rule::default()
+        });
+        let compiled = compile_config(&config).unwrap();
+        let edge_ctx = ForegroundContext {
+            platform: Platform::Macos,
+            process: "com.microsoft.edgemac".into(),
+            bundle_id: "com.microsoft.edgemac".into(),
+        };
+        assert!(match_typed(&compiled, "vst", None, &edge_ctx).is_some());
+
+        // Blacklist still blocks the degraded focus case-insensitively.
+        config
+            .globals
+            .blacklist
+            .push("COM.MICROSOFT.EDGEMAC".into());
+        let blacklisted = compile_config(&config).unwrap();
+        assert!(match_typed(&blacklisted, "vst", None, &edge_ctx).is_none());
     }
 
     #[test]
