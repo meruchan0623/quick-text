@@ -102,10 +102,38 @@ pub fn install() {
     });
 }
 
+const MAX_CRASH_REPORTS: usize = 50;
+
 /// Where crash records go: the data directory, known once setup resolved
 /// it. Panics before that leave no crash record (the stderr line says so).
 pub fn set_crash_dir(dir: PathBuf) {
+    prune_crash_reports(&dir, MAX_CRASH_REPORTS);
     let _ = CRASH_DIR.set(dir);
+}
+
+fn prune_crash_reports(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("crash-") && name.ends_with(".txt") {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = files.len() - keep;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// What one crash record contains.
@@ -259,6 +287,8 @@ pub fn write_report(dir: &Path, now: SystemTime, text: &str) -> io::Result<PathB
             Ok(mut file) => {
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
+                drop(file);
+                prune_crash_reports(dir, MAX_CRASH_REPORTS);
                 return Ok(path);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -706,6 +736,21 @@ mod tests {
         assert!(!stdout.contains(STDERR_SENTINEL), "stdout leaks:\n{stdout}");
         let record = fs::read_to_string(&records[0]).unwrap();
         assert!(!record.contains(STDERR_SENTINEL), "{record}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_report_rotates_to_latest_50_crash_files() {
+        let dir = temp_dir();
+        for sec in 0..55u64 {
+            write_report(&dir, UNIX_EPOCH + Duration::from_secs(sec), "report").unwrap();
+        }
+        let records = crash_files(&dir);
+        assert_eq!(records.len(), 50);
+        // Oldest 5 (seconds 0..=4 -> 19700101-000000..04) were pruned.
+        assert!(!dir.join("crash-19700101-000000.txt").exists());
+        assert!(dir.join("crash-19700101-000005.txt").exists());
+        assert!(dir.join("crash-19700101-000054.txt").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

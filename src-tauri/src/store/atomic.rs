@@ -9,18 +9,23 @@ pub fn atomic_json<T: Serialize + ?Sized>(path: &Path, config: &T) -> Result<(),
     let bytes = serde_json::to_vec_pretty(config).map_err(CommandError::internal)?;
     let write = |e: std::io::Error| CommandError::io(IoOp::Write, Some(path), &e);
     use std::io::Write;
-    let mut f = fs::File::create(&tmp).map_err(write)?;
-    f.write_all(&bytes).map_err(write)?;
-    f.sync_all().map_err(write)?;
-    drop(f);
-    // `store_write_fail` fault: the replace step fails, as with a full disk
-    // or a file held open without sharing; the target stays as it was.
-    if crate::faults::take(FaultPoint::StoreWriteFail).is_some() {
+    let result = (|| {
+        let mut f = fs::File::create(&tmp).map_err(write)?;
+        f.write_all(&bytes).map_err(write)?;
+        f.sync_all().map_err(write)?;
+        drop(f);
+        // `store_write_fail` fault: the replace step fails, as with a full disk
+        // or a file held open without sharing; the target stays as it was.
+        if crate::faults::take(FaultPoint::StoreWriteFail).is_some() {
+            let e = std::io::Error::other("injected store_write_fail");
+            return Err(CommandError::io(IoOp::Rename, Some(path), &e));
+        }
+        replace_file(&tmp, path).map_err(|e| CommandError::io(IoOp::Rename, Some(path), &e))
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        let e = std::io::Error::other("injected store_write_fail");
-        return Err(CommandError::io(IoOp::Rename, Some(path), &e));
     }
-    replace_file(&tmp, path).map_err(|e| CommandError::io(IoOp::Rename, Some(path), &e))
+    result
 }
 
 /// Moves `from` over `to` in one step, replacing `to` if it exists:
@@ -63,4 +68,28 @@ unsafe extern "system" {
 #[cfg(windows)]
 unsafe fn windows_replace(from: *const u16, to: *const u16) -> i32 {
     move_file_ex(from, to, 1 | 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_replace_removes_temp_file() {
+        let dir = std::env::temp_dir().join(format!("quicker-atomic-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.json");
+        // Replacing a directory fails on all platforms.
+        fs::create_dir_all(&target).unwrap();
+        let err = atomic_json(&target, &serde_json::json!({"ok": true})).unwrap_err();
+        assert!(matches!(
+            err,
+            CommandError::Io {
+                op: IoOp::Rename,
+                ..
+            }
+        ));
+        assert!(!target.with_extension("json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

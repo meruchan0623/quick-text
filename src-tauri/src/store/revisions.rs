@@ -10,7 +10,9 @@ use crate::error::{CommandError, EntityKind, IoOp};
 use quicker_domain::*;
 use quicker_platform::health::PauseReasons;
 use sha2::{Digest, Sha256};
-use std::{fs, io, path::Path, sync::atomic::Ordering};
+use std::{collections::BTreeSet, fs, io, path::Path, sync::atomic::Ordering};
+
+const MAX_KEPT_REVISIONS: usize = 30;
 
 impl Store {
     pub fn publish(&mut self, config: Config) -> Result<(), CommandError> {
@@ -130,7 +132,10 @@ impl Store {
             };
             let records: Vec<PreviousRevision> =
                 std::iter::once(previous).chain(committed).collect();
-            if let Err(e) = self.meta.update(|meta| meta.previous_revisions = records) {
+            if let Err(e) = self.meta.update(|meta| {
+                meta.previous_revisions = records;
+                meta.highest_revision = meta.highest_revision.max(config.revision);
+            }) {
                 tracing::warn!(event = "store.meta_write_failed", error = %e, "store-meta.json not written");
             }
             self.write_data(&self.dir.join("active.json"), &config)?;
@@ -163,6 +168,9 @@ impl Store {
             tracing::info!(event = "store.safe_mode_import", "import published");
             self.set_safe_mode(None);
         }
+        if self.safe_mode.is_none() && self.meta.read(|meta| meta.backup_pre_0_4.is_some()) {
+            self.prune_revisions(MAX_KEPT_REVISIONS);
+        }
         self.report_store_state();
         // Which team phrases a personal rule shadows may have changed.
         self.report_cloud();
@@ -187,16 +195,63 @@ impl Store {
     /// R8-2). A `revisions/` that cannot be listed refuses the publish.
     fn next_revision(&self) -> Result<u64, CommandError> {
         let revisions = self.dir.join("revisions");
+        let meta_highest = self.meta.read(|meta| meta.highest_revision);
         occupied_revision_numbers(&revisions)
             .map_err(|e| CommandError::io(IoOp::Read, Some(&revisions), &e))?
             .into_iter()
-            .fold(self.active.revision, u64::max)
+            .fold(self.active.revision.max(meta_highest), u64::max)
             .checked_add(1)
             .ok_or_else(|| {
                 CommandError::internal(
                     "Revision counter exhausted; preserve data and start a new profile",
                 )
             })
+    }
+
+    fn prune_revisions(&self, keep_latest: usize) {
+        let revisions_dir = self.dir.join("revisions");
+        let Ok(entries) = fs::read_dir(&revisions_dir) else {
+            return;
+        };
+        let mut present = BTreeSet::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let number = stem.strip_suffix(".metadata").unwrap_or(stem);
+            if is_revision_stem(number) {
+                if let Ok(rev) = number.parse::<u64>() {
+                    present.insert(rev);
+                }
+            }
+        }
+        if present.len() <= keep_latest {
+            return;
+        }
+        let mut keep: BTreeSet<u64> = present.iter().rev().take(keep_latest).copied().collect();
+        keep.insert(self.active.revision);
+        if let Some(prev) = &self.previous {
+            keep.insert(prev.revision);
+        }
+        self.meta.read(|meta| {
+            if let Some(last_good) = meta.last_good_revision {
+                keep.insert(last_good);
+            }
+            for rec in &meta.previous_revisions {
+                keep.insert(rec.active);
+                if let Some(rev) = rec.revision {
+                    keep.insert(rev);
+                }
+            }
+        });
+        for rev in present {
+            if !keep.contains(&rev) {
+                let _ = fs::remove_file(revisions_dir.join(format!("{rev}.json")));
+                let _ = fs::remove_file(revisions_dir.join(format!("{rev}.metadata.json")));
+            }
+        }
     }
     pub fn rollback_previous(&mut self) -> Result<(), CommandError> {
         self.ensure_writable()?;
@@ -810,6 +865,31 @@ mod tests {
             s.publish(Config::default()),
             Err(CommandError::RevisionConflict { current: 5 })
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn publish_prunes_revisions_beyond_30_while_keeping_protected_and_highest_revision() {
+        let dir = std::env::temp_dir().join(format!("quicktext-prune-{}", uuid::Uuid::new_v4()));
+        let mut s = Store::load(dir.clone());
+        // Publish 36 revisions so older ones exceed the 30-revision window.
+        for i in 1..=36 {
+            let mut cfg = s.active.clone();
+            cfg.globals.word_separators = format!("s{i}");
+            s.publish(cfg).unwrap();
+            if i == 2 {
+                s.mark_last_good(s.active.revision).unwrap();
+            }
+        }
+        let revisions_dir = dir.join("revisions");
+        let last_good = s.meta.read(|m| m.last_good_revision).unwrap();
+        // last_good (rev 2) is protected even though it is older than the 30-revision window.
+        assert!(revisions_dir.join(format!("{last_good}.json")).exists());
+        // Revision 1 (not protected) was pruned.
+        assert!(!revisions_dir.join("1.json").exists());
+        // Highest revision is recorded monotonically.
+        let highest = s.meta.read(|m| m.highest_revision);
+        assert_eq!(highest, s.active.revision);
         fs::remove_dir_all(dir).unwrap();
     }
 }

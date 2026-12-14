@@ -48,6 +48,8 @@ pub struct StoreMeta {
     /// `backup-pre-0.4` was in the way. Set with `backup_pre_0_4: true`;
     /// absent otherwise and in a file from before it existed.
     pub backup_pre_0_4_dir: Option<String>,
+    /// Monotonic high-water mark of issued revisions, preserved across pruning.
+    pub highest_revision: u64,
     /// Fields written by a newer release, kept verbatim (B-43).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
