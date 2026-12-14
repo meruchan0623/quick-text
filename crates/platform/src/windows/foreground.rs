@@ -82,7 +82,10 @@ fn query_process_image(pid: u32) -> Option<(String, String)> {
     }
 }
 
-unsafe extern "system" fn enum_running_apps_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+unsafe extern "system" fn enum_running_apps_window(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> windows_sys::core::BOOL {
     if IsWindowVisible(hwnd) == 0 {
         return 1;
     }
