@@ -23,7 +23,8 @@ export const CLOUD_MAX_TRIGGER_CHARS = 64;
 export const CLOUD_MAX_BODY_CHARS = 20_000;
 
 /** The 自动同步间隔 choices (§2), in minutes; 0 is manual only. */
-export const AUTO_SYNC_MINUTES: readonly number[] = [0, 15, 30, 60, 120, 240];
+export const AUTO_SYNC_MINUTES: readonly number[] = [0, 2, 15, 30, 60, 120, 240];
+export const DEFAULT_AUTO_SYNC_MINUTES = 2;
 
 export const autoSyncLabel = (minutes: number): string =>
   minutes === 0

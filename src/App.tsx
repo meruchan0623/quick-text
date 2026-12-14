@@ -51,6 +51,9 @@ import {
   unreadableEntries,
 } from './lib/rules';
 import {
+  AUTO_SYNC_MINUTES,
+  DEFAULT_AUTO_SYNC_MINUTES,
+  autoSyncLabel,
   ASSET_DOWNLOAD_ERROR,
   cloudMappings,
   cloudRuleName,
@@ -865,6 +868,18 @@ export default function App({
       setError(errorText(e));
     }
   };
+  const changeAutoSyncMinutes = (minutes: number) => {
+    const current = cloud.state?.settings;
+    if (!current || current.auto_sync_minutes === minutes) return;
+    void cloudRun(async () => {
+      await cloudSyncer.saveSettings({
+        enabled: current.enabled,
+        base_url: current.base_url,
+        key: '',
+        auto_sync_minutes: minutes,
+      });
+    });
+  };
   const syncPhrases = () =>
     cloudRun(async () => {
       const s = await cloudSyncer.syncNow();
@@ -1006,6 +1021,11 @@ export default function App({
   });
   const settingsOpen = tab === 'settings';
   const hasUpdate = updateAvailable(updates);
+  const autoSyncMinutes = cloud.state?.settings.auto_sync_minutes ?? DEFAULT_AUTO_SYNC_MINUTES;
+  const headerSyncIntervals = AUTO_SYNC_MINUTES.includes(autoSyncMinutes)
+    ? AUTO_SYNC_MINUTES
+    : [...AUTO_SYNC_MINUTES, autoSyncMinutes];
+  const headerSyncBusy = !cloud.state || cloud.pending !== null || cloud.state.status.syncing;
   return (
     <div className="app">
       <header>
@@ -1039,6 +1059,32 @@ export default function App({
         </div>
         {/* Unsaved parameters stay in view from the list too; 设置 shows them in its head. */}
         {localDirty && !settingsOpen && <span className="revision">参数有未保存修改</span>}
+        {cloud.status !== 'unsupported' && (
+          <div className="header-sync">
+            <select
+              className="header-sync-interval"
+              aria-label="选择同步间隔"
+              title="选择同步间隔"
+              value={autoSyncMinutes}
+              disabled={headerSyncBusy}
+              onChange={(e) => changeAutoSyncMinutes(Number(e.target.value))}
+            >
+              {headerSyncIntervals.map((m) => (
+                <option key={m} value={m}>
+                  {autoSyncLabel(m)}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="header-sync-button"
+              disabled={headerSyncBusy}
+              onClick={() => void syncPhrases()}
+            >
+              {cloud.state?.status.syncing ? '正在同步…' : '立即同步'}
+            </button>
+          </div>
+        )}
         <button
           type="button"
           className={`settings-toggle${settingsOpen ? ' active' : ''}`}

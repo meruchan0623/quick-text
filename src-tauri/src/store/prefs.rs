@@ -279,8 +279,8 @@ impl ClipboardPrefs {
 
 /// `app.cloud.auto_sync_minutes` values (docs/cloud-phrases.md §2); 0 is
 /// "no timer" (manual sync only).
-pub const AUTO_SYNC_MINUTES: [u32; 6] = [0, 15, 30, 60, 120, 240];
-const DEFAULT_AUTO_SYNC_MINUTES: u32 = 30;
+pub const AUTO_SYNC_MINUTES: [u32; 7] = [0, 2, 15, 30, 60, 120, 240];
+const DEFAULT_AUTO_SYNC_MINUTES: u32 = 2;
 
 /// `app.cloud`: the team phrase subscription (docs/cloud-phrases.md §2).
 ///
@@ -296,7 +296,7 @@ pub struct CloudPrefs {
     pub base_url: String,
     /// The sync key; empty when none is set.
     pub key: String,
-    /// One of [`AUTO_SYNC_MINUTES`]; 30 by default.
+    /// One of [`AUTO_SYNC_MINUTES`]; 2 by default.
     pub auto_sync_minutes: u32,
     /// Team phrase ids switched off on this computer, without the `cloud:`
     /// prefix, sorted and unique.
@@ -883,7 +883,7 @@ mod tests {
         let cloud = prefs.app.cloud.unwrap();
         assert!(cloud.enabled);
         assert_eq!((cloud.base_url.as_str(), cloud.key.as_str()), ("", ""));
-        assert_eq!(cloud.auto_sync_minutes, 30);
+        assert_eq!(cloud.auto_sync_minutes, 2);
         assert_eq!(cloud.disabled_ids, ["a"]);
         // The rest of the file still reads; nothing was quarantined.
         assert!(!prefs.app.auto_listen_on_start);

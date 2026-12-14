@@ -13,6 +13,7 @@
 // (e.g. `quickerMock.recordExecution({ outcome: 'dropped_busy' })`).
 import {
   AUTO_SYNC_MINUTES,
+  DEFAULT_AUTO_SYNC_MINUTES,
   CLOUD_MAX_BODY_CHARS,
   CLOUD_MAX_TRIGGER_CHARS,
   LOCAL_INPUT_PLACEHOLDERS,
@@ -557,7 +558,7 @@ export class MockBackend {
       enabled: subscribed,
       base_url: subscribed ? 'https://cs.example.com' : '',
       key: subscribed ? 'mock-sync-key' : '',
-      auto_sync_minutes: 30,
+      auto_sync_minutes: DEFAULT_AUTO_SYNC_MINUTES,
       disabled_ids: subscribed ? ['mock-cloud-5'] : [],
       mappings: [],
     };
@@ -1088,7 +1089,7 @@ export class MockBackend {
         errors.push(
           diagnostic(
             'invalid_interval',
-            '自动同步间隔只能是 0（仅手动）、15、30、60、120 或 240 分钟',
+            '自动同步间隔只能是 0（仅手动）、2、15、30、60、120 或 240 分钟',
             'settings.auto_sync_minutes',
           ),
         );

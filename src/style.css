@@ -527,9 +527,25 @@ header {
   background: var(--dot-fail);
   box-shadow: 0 0 0 2px var(--surface);
 }
+.header-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.header-sync-interval,
+.header-sync-button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.header-sync + .settings-toggle {
+  margin-left: 0;
+}
 header > .revision {
   margin-left: auto;
 }
+header > .revision + .header-sync,
 header > .revision + .settings-toggle {
   margin-left: 0;
 }
@@ -1848,6 +1864,7 @@ input[aria-invalid='true'] {
   header > .revision {
     display: none;
   }
+  header > .revision + .header-sync,
   header > .revision + .settings-toggle {
     margin-left: auto;
   }
