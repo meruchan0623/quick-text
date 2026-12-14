@@ -7,6 +7,7 @@
 //! store are trusted as by the browser. Redirects are not followed: a redirect could
 //! carry the key to another address or downgrade to plain HTTP.
 use super::{code, SyncError};
+use parking_lot::Mutex;
 use reqwest::{
     header::{HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH},
     StatusCode, Url,
@@ -19,6 +20,47 @@ pub const DOWNLOAD_PATH: &str = "/integrations/quick-text/v1/phrase-table";
 /// Followed by the asset name; next to [`DOWNLOAD_PATH`] on the same server.
 const ASSET_PATH: &str = "/integrations/quick-text/v1/phrase-assets/";
 const USER_AGENT: &str = concat!("Quicktext/", env!("CARGO_PKG_VERSION"));
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Lazily initialized and reused HTTP clients for team phrase sync: one with system
+/// proxy settings and one with `no_proxy()` for loopback addresses.
+#[derive(Default)]
+pub struct HttpClients {
+    proxy_client: Mutex<Option<reqwest::Client>>,
+    loopback_no_proxy_client: Mutex<Option<reqwest::Client>>,
+}
+
+impl HttpClients {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn client_for(&self, url: &Url, limits: &FetchLimits) -> Result<reqwest::Client, SyncError> {
+        let loopback = is_loopback(url);
+        let slot = if loopback {
+            &self.loopback_no_proxy_client
+        } else {
+            &self.proxy_client
+        };
+        let mut guard = slot.lock();
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        if loopback {
+            // A local development server is never reached through a proxy.
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|e| request_error(e, "client", limits))?;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+}
 
 /// The budget of one download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,13 +153,25 @@ fn is_loopback(url: &Url) -> bool {
 
 /// One download. `key` goes into `Authorization: Bearer` (marked sensitive, so no
 /// `Debug` of the request shows it); `etag` into `If-None-Match`.
+#[cfg(test)]
 pub async fn fetch(
     url: &Url,
     key: &str,
     etag: Option<&str>,
     limits: &FetchLimits,
 ) -> Result<Fetched, SyncError> {
-    let mut request = authorized_get(url, key, limits)?.header(ACCEPT, "application/json");
+    fetch_with_clients(&HttpClients::default(), url, key, etag, limits).await
+}
+
+/// One download reusing a shared [`HttpClients`] pool.
+pub async fn fetch_with_clients(
+    clients: &HttpClients,
+    url: &Url,
+    key: &str,
+    etag: Option<&str>,
+    limits: &FetchLimits,
+) -> Result<Fetched, SyncError> {
+    let mut request = authorized_get(clients, url, key, limits)?.header(ACCEPT, "application/json");
     if let Some(etag) = etag.and_then(|etag| HeaderValue::from_str(etag).ok()) {
         request = request.header(IF_NONE_MATCH, etag);
     }
@@ -175,21 +229,12 @@ pub async fn fetch(
 /// A GET with the download rules (docs/cloud-phrases.md §3): the time budget, no redirects, the
 /// User-Agent, the sync key marked sensitive; no proxy for a local development server.
 fn authorized_get(
+    clients: &HttpClients,
     url: &Url,
     key: &str,
     limits: &FetchLimits,
 ) -> Result<reqwest::RequestBuilder, SyncError> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(limits.timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(USER_AGENT);
-    if is_loopback(url) {
-        // A local development server is never reached through a proxy.
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|e| request_error(e, "client", limits))?;
+    let client = clients.client_for(url, limits)?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
         SyncError::new(
             code::NOT_CONFIGURED,
@@ -198,7 +243,10 @@ fn authorized_get(
         )
     })?;
     auth.set_sensitive(true);
-    Ok(client.get(url.clone()).header(AUTHORIZATION, auth))
+    Ok(client
+        .get(url.clone())
+        .timeout(limits.timeout)
+        .header(AUTHORIZATION, auth))
 }
 
 /// The body, `None` as soon as it is known to be over `limits.max_bytes`: announced, or while it
@@ -240,7 +288,8 @@ pub fn asset_url(table_url: &Url, asset: &str) -> Result<Url, SyncError> {
 /// One image (docs/image-and-zip-package.md §5), under the rules of the table download; the body
 /// limit is the asset limit. Failures are coded like the table's: `unauthorized` for 401 and 403,
 /// else `network`, `timeout`, `http_status` or `too_large`. Messages are the caller's to replace.
-pub async fn fetch_asset(
+pub async fn fetch_asset_with_clients(
+    clients: &HttpClients,
     table_url: &Url,
     key: &str,
     asset: &str,
@@ -251,7 +300,7 @@ pub async fn fetch_asset(
         timeout: limits.timeout,
         max_bytes: quicker_domain::MAX_ASSET_BYTES,
     };
-    let mut response = authorized_get(&url, key, &limits)?
+    let mut response = authorized_get(clients, &url, key, &limits)?
         .send()
         .await
         .map_err(|e| request_error(e, "request", &limits))?;
@@ -526,5 +575,46 @@ mod tests {
                 || matches!(&fetched, Err(e) if e.code == code::HTTP_STATUS),
             "{fetched:?}"
         );
+    }
+
+    #[test]
+    fn http_clients_caches_proxy_and_loopback_clients_separately() {
+        let clients = HttpClients::new();
+        assert!(clients.proxy_client.lock().is_none());
+        assert!(clients.loopback_no_proxy_client.lock().is_none());
+
+        let remote = Url::parse("https://phrases.example.com/test").unwrap();
+        let local = Url::parse("http://127.0.0.1:8080/test").unwrap();
+        let lim = limits();
+
+        assert!(clients.client_for(&remote, &lim).is_ok());
+        assert!(clients.proxy_client.lock().is_some());
+        assert!(clients.loopback_no_proxy_client.lock().is_none());
+
+        assert!(clients.client_for(&local, &lim).is_ok());
+        assert!(clients.loopback_no_proxy_client.lock().is_some());
+
+        // Reusing the same HttpClients across multiple requests works with per-request timeouts.
+        let server = FakeServer::start(vec![
+            Reply::now(http("200 OK", &[], b"{\"a\":1}")),
+            Reply::now(http("304 Not Modified", &[], b"")),
+        ]);
+        let url = endpoint(&server.base_url()).unwrap();
+        let first = tauri::async_runtime::block_on(fetch_with_clients(
+            &clients,
+            &url,
+            "qtk_abc.secret",
+            None,
+            &lim,
+        ));
+        assert!(matches!(first, Ok(Fetched::Modified { .. })));
+        let second = tauri::async_runtime::block_on(fetch_with_clients(
+            &clients,
+            &url,
+            "qtk_abc.secret",
+            None,
+            &lim,
+        ));
+        assert_eq!(second.unwrap(), Fetched::NotModified);
     }
 }

@@ -23,7 +23,7 @@
 //! - Safe mode is left alone: the store merges into the engine only outside it.
 use super::{
     cache, cache_source, code,
-    fetch::{self, FetchLimits, Fetched},
+    fetch::{self, FetchLimits, Fetched, HttpClients},
     now_rfc3339, CloudCache, CloudMappingBatchPatch, CloudSettingsInput, CloudState, SyncError,
     SyncStatus,
 };
@@ -94,6 +94,7 @@ pub struct CloudSync {
     next: Mutex<Option<Instant>>,
     wake: Condvar,
     limits: FetchLimits,
+    clients: HttpClients,
 }
 
 impl Default for CloudSync {
@@ -117,6 +118,7 @@ impl CloudSync {
             next: Mutex::new(None),
             wake: Condvar::new(),
             limits,
+            clients: HttpClients::new(),
         }
     }
 
@@ -308,7 +310,14 @@ async fn run(store: &Managed, hub: &CloudSync, trigger: Trigger) -> (CloudState,
         }
         Prepared::Run(plan) => plan,
     };
-    let fetched = fetch::fetch(&plan.url, &plan.key, plan.etag.as_deref(), &hub.limits).await;
+    let fetched = fetch::fetch_with_clients(
+        &hub.clients,
+        &plan.url,
+        &plan.key,
+        plan.etag.as_deref(),
+        &hub.limits,
+    )
+    .await;
     let outcome = match fetched {
         Ok(Fetched::Modified { body, etag }) => {
             parse(&body).map(|(raw, table)| Downloaded::New { raw, table, etag })
@@ -367,7 +376,14 @@ async fn download_assets(
         if store.lock().cloud.epoch != plan.epoch {
             break;
         }
-        let fetched = fetch::fetch_asset(&plan.url, &plan.key, &asset, &hub.limits).await;
+        let fetched = fetch::fetch_asset_with_clients(
+            &hub.clients,
+            &plan.url,
+            &plan.key,
+            &asset,
+            &hub.limits,
+        )
+        .await;
         let stored = fetched.and_then(|bytes| store_download(&plan.dir, &asset, &bytes));
         let Err(e) = stored else {
             result.arrived += 1;
@@ -797,7 +813,7 @@ fn validate(base_url: &str, key: Option<&str>, minutes: u32) -> Result<(), Comma
         diagnostics.push(
             Diagnostic::error(
                 "invalid_interval",
-                "自动同步间隔只能是 0（仅手动）、15、30、60、120 或 240 分钟",
+                "自动同步间隔只能是 0（仅手动）、2、15、30、60、120 或 240 分钟",
                 SourceSpan::default(),
             )
             .at("settings.auto_sync_minutes"),

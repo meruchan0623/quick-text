@@ -22,9 +22,12 @@ use crate::{
     error::CommandError,
     update::{self, kind, Source, UpdateCheck, UpdateDownload, UpdateInfo},
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tauri::{
@@ -71,11 +74,40 @@ struct Ready {
     bytes: Vec<u8>,
 }
 
+struct WakeSignal {
+    stopped: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        *self.stopped.lock() = true;
+        self.condvar.notify_all();
+    }
+
+    fn wait_for(&self, d: Duration) -> bool {
+        let mut stopped = self.stopped.lock();
+        if *stopped {
+            return true;
+        }
+        self.condvar.wait_for(&mut stopped, d);
+        *stopped
+    }
+}
+
 /// Managed state.
 pub struct AutoUpdate {
     urls: Vec<(Source, String)>,
     busy: AtomicBool,
     quit_requested: AtomicBool,
+    wake: Arc<WakeSignal>,
     /// What the last manual check found, for 「下载更新」.
     pending: Mutex<Option<Candidate>>,
     ready: Mutex<Option<Ready>>,
@@ -124,28 +156,35 @@ pub fn init(app: &AppHandle, tray_menu: Menu<Wry>) {
         channel = CHANNEL,
         "auto-update enabled"
     );
+    let wake = Arc::new(WakeSignal::new());
     app.manage(AutoUpdate {
         urls,
         busy: AtomicBool::new(false),
         quit_requested: AtomicBool::new(false),
+        wake: Arc::clone(&wake),
         pending: Mutex::new(None),
         ready: Mutex::new(None),
         menu: Mutex::new(Some(tray_menu)),
     });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio_sleep(FIRST_CHECK).await;
+        if wait_or_stop(&wake, FIRST_CHECK).await {
+            return;
+        }
         loop {
             check(&app).await;
-            tokio_sleep(INTERVAL).await;
+            if wait_or_stop(&wake, INTERVAL).await {
+                return;
+            }
         }
     });
 }
 
-async fn tokio_sleep(d: Duration) {
-    // tauri's async runtime is tokio; a blocking sleep on a helper thread keeps us off its timer
-    // feature set.
-    let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(d)).await;
+async fn wait_or_stop(wake: &Arc<WakeSignal>, d: Duration) -> bool {
+    let wake = Arc::clone(wake);
+    tauri::async_runtime::spawn_blocking(move || wake.wait_for(d))
+        .await
+        .unwrap_or(true)
 }
 
 fn updater(app: &AppHandle, url: &str, restart: bool) -> Option<tauri_plugin_updater::Updater> {
@@ -428,6 +467,7 @@ pub fn install_now(app: &AppHandle) {
 pub fn note_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AutoUpdate>() {
         state.quit_requested.store(true, Ordering::Release);
+        state.wake.signal();
     }
 }
 
@@ -436,6 +476,7 @@ pub fn install_on_exit(app: &AppHandle) {
     let Some(state) = app.try_state::<AutoUpdate>() else {
         return;
     };
+    state.wake.signal();
     if !state.quit_requested.load(Ordering::Acquire) {
         return;
     }
@@ -498,5 +539,18 @@ mod tests {
         assert!(Busy::take(&flag).is_none());
         drop(first);
         assert!(Busy::take(&flag).is_some());
+    }
+
+    #[test]
+    fn wake_signal_times_out_or_wakes_immediately_on_signal() {
+        let wake = Arc::new(WakeSignal::new());
+        assert!(!wake.wait_for(Duration::from_millis(5)));
+
+        let waiter = Arc::clone(&wake);
+        let handle = std::thread::spawn(move || waiter.wait_for(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(10));
+        wake.signal();
+        assert!(handle.join().unwrap());
+        assert!(wake.wait_for(Duration::from_secs(60)));
     }
 }
