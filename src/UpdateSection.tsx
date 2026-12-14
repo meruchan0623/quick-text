@@ -249,86 +249,86 @@ export default function UpdateSection({ updates }: { updates: UpdateController }
     <section className="settings-card update-card" aria-label="更新">
       <h3>更新</h3>
       <div className="update-head">
-          <span>
-            当前版本 <strong>{current === null ? '—' : withV(current)}</strong>
-          </span>
-          <button
-            onClick={() => void updates.check()}
-            disabled={checking || (download?.running ?? false) || updates.installing}
-          >
-            {checking ? '正在检查…' : '检查更新'}
-          </button>
-        </div>
-        {error && (
-          <p className="update-error" role="alert">
-            检查更新失败：{error}
-          </p>
-        )}
-        {result && !latest && (
-          <p className="update-latest" role="status">
-            已是最新版本
-          </p>
-        )}
-        {latest && (
-          <div className="update-found" role="status">
-            <div className="update-title">
-              <strong>发现新版本 {withV(latest.version)}</strong>
-              {date && <small className="muted">{date}</small>}
-            </div>
-            {latest.notes.trim() && (
-              <details className="update-notes">
-                <summary>更新内容</summary>
-                <pre>{latest.notes}</pre>
-              </details>
-            )}
-            <div className="update-download">
-              {ready ? (
-                <>
-                  <span className="update-ok">已下载 · 签名校验通过</span>
-                  <button
-                    className="primary"
-                    disabled={updates.installing}
-                    onClick={() => void updates.install()}
-                  >
-                    {updates.installing ? '正在安装…' : '重启并更新'}
-                  </button>
-                </>
-              ) : (
+        <span>
+          当前版本 <strong>{current === null ? '—' : withV(current)}</strong>
+        </span>
+        <button
+          onClick={() => void updates.check()}
+          disabled={checking || (download?.running ?? false) || updates.installing}
+        >
+          {checking ? '正在检查…' : '检查更新'}
+        </button>
+      </div>
+      {error && (
+        <p className="update-error" role="alert">
+          检查更新失败：{error}
+        </p>
+      )}
+      {result && !latest && (
+        <p className="update-latest" role="status">
+          已是最新版本
+        </p>
+      )}
+      {latest && (
+        <div className="update-found" role="status">
+          <div className="update-title">
+            <strong>发现新版本 {withV(latest.version)}</strong>
+            {date && <small className="muted">{date}</small>}
+          </div>
+          {latest.notes.trim() && (
+            <details className="update-notes">
+              <summary>更新内容</summary>
+              <pre>{latest.notes}</pre>
+            </details>
+          )}
+          <div className="update-download">
+            {ready ? (
+              <>
+                <span className="update-ok">已下载 · 签名校验通过</span>
                 <button
                   className="primary"
-                  disabled={running}
-                  onClick={() => void updates.startDownload()}
+                  disabled={updates.installing}
+                  onClick={() => void updates.install()}
                 >
-                  {running ? '正在下载…' : '下载更新'}
+                  {updates.installing ? '正在安装…' : '重启并更新'}
                 </button>
-              )}
-              {running && <Progress progress={download.progress} size={null} />}
-            </div>
-            {ready && (
-              <small className="muted">不重启的话，下次从托盘「退出全部」时会自动安装。</small>
+              </>
+            ) : (
+              <button
+                className="primary"
+                disabled={running}
+                onClick={() => void updates.startDownload()}
+              >
+                {running ? '正在下载…' : '下载更新'}
+              </button>
             )}
-            {mine && download.error && (
-              <p className="update-error" role="alert">
-                下载失败：{download.error}
-              </p>
-            )}
-            {updates.installError && (
-              <p className="update-error" role="alert">
-                {updates.installError}
-              </p>
-            )}
+            {running && <Progress progress={download.progress} size={null} />}
           </div>
-        )}
-        <div className="inline update-options">
-          <label>
-            <input
-              type="checkbox"
-              checked={updates.autoCheck}
-              onChange={(e) => updates.setAutoCheck(e.target.checked)}
-            />
-            自动检查更新
-          </label>
+          {ready && (
+            <small className="muted">不重启的话，下次从托盘「退出全部」时会自动安装。</small>
+          )}
+          {mine && download.error && (
+            <p className="update-error" role="alert">
+              下载失败：{download.error}
+            </p>
+          )}
+          {updates.installError && (
+            <p className="update-error" role="alert">
+              {updates.installError}
+            </p>
+          )}
         </div>
+      )}
+      <div className="inline update-options">
+        <label>
+          <input
+            type="checkbox"
+            checked={updates.autoCheck}
+            onChange={(e) => updates.setAutoCheck(e.target.checked)}
+          />
+          自动检查更新
+        </label>
+      </div>
     </section>
   );
 }

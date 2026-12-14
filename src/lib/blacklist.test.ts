@@ -73,7 +73,10 @@ describe('buildBlacklistView', () => {
   });
 
   it('falls back to id when running app name is empty', () => {
-    const view = buildBlacklistView(['foo.exe'], [{ id: 'foo.exe', name: '  ', platform: 'windows' }]);
+    const view = buildBlacklistView(
+      ['foo.exe'],
+      [{ id: 'foo.exe', name: '  ', platform: 'windows' }],
+    );
     expect(view.checked).toEqual([
       { id: 'foo.exe', name: 'foo.exe', running: true, checked: true },
     ]);

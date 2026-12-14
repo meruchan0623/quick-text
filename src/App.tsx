@@ -1836,7 +1836,9 @@ export default function App({
                       <Field label="默认输入法删除方式">
                         <select
                           value={config.globals.ime_erasure}
-                          onChange={(e) => change({ ...config.globals, ime_erasure: e.target.value })}
+                          onChange={(e) =>
+                            change({ ...config.globals, ime_erasure: e.target.value })
+                          }
                         >
                           <option value="escape">按 Esc 关闭选字框</option>
                           <option value="backspace">Backspace 删除已上屏字符</option>
@@ -1872,7 +1874,8 @@ export default function App({
                                 : platform === 'windows'
                                   ? w.process
                                   : '';
-                            if (!identity) throw new Error('目标平台或应用标识未确认，黑名单未修改');
+                            if (!identity)
+                              throw new Error('目标平台或应用标识未确认，黑名单未修改');
                             // The globals as they are now, not as they were before the await.
                             const { globals } = editorConfig.current;
                             change({
@@ -1965,11 +1968,7 @@ export default function App({
             />
             <p className="muted license">
               Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md ·{' '}
-              <button
-                type="button"
-                className="link-button"
-                onClick={() => void openProjectPage()}
-              >
+              <button type="button" className="link-button" onClick={() => void openProjectPage()}>
                 GitHub 项目
               </button>
             </p>

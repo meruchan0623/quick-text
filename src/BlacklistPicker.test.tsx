@@ -125,9 +125,7 @@ describe('BlacklistPicker', () => {
     expect(rows.some((r) => r.textContent.includes('Google Chrome'))).toBe(true);
 
     // Window focus triggers refresh
-    backend.runningApps = [
-      { id: 'Code.exe', name: 'Visual Studio Code', platform: 'windows' },
-    ];
+    backend.runningApps = [{ id: 'Code.exe', name: 'Visual Studio Code', platform: 'windows' }];
     await act(async () => {
       window.dispatchEvent(new Event('focus'));
       await Promise.resolve();

@@ -144,7 +144,9 @@ unsafe extern "system" fn enum_running_apps_window(hwnd: HWND, lparam: LPARAM) -
 }
 
 fn query_version_string(buf: &[u8], lang: u16, code_page: u16, field: &str) -> Option<String> {
-    let sub_block = wide(&format!("\\StringFileInfo\\{lang:04x}{code_page:04x}\\{field}"));
+    let sub_block = wide(&format!(
+        "\\StringFileInfo\\{lang:04x}{code_page:04x}\\{field}"
+    ));
     let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut val_len: u32 = 0;
     let ok = unsafe {
@@ -183,9 +185,7 @@ fn read_pe_display_name(full_path: &str) -> Option<String> {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
-    let ok = unsafe {
-        GetFileVersionInfoW(wide_path.as_ptr(), 0, size, buf.as_mut_ptr().cast())
-    };
+    let ok = unsafe { GetFileVersionInfoW(wide_path.as_ptr(), 0, size, buf.as_mut_ptr().cast()) };
     if ok == 0 {
         return None;
     }
@@ -206,9 +206,8 @@ fn read_pe_display_name(full_path: &str) -> Option<String> {
         && trans_len as usize >= size_of::<LangAndCodePage>()
     {
         let count = trans_len as usize / size_of::<LangAndCodePage>();
-        let entries = unsafe {
-            std::slice::from_raw_parts(trans_ptr.cast::<LangAndCodePage>(), count)
-        };
+        let entries =
+            unsafe { std::slice::from_raw_parts(trans_ptr.cast::<LangAndCodePage>(), count) };
         for entry in entries {
             let pair = (entry.language, entry.code_page);
             if !translations.contains(&pair) {

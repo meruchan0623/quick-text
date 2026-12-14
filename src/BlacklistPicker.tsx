@@ -93,10 +93,7 @@ export default function BlacklistPicker({
     };
   }, [pollIntervalMs, unsupported]);
 
-  const view = useMemo(
-    () => buildBlacklistView(blacklist, runningApps),
-    [blacklist, runningApps],
-  );
+  const view = useMemo(() => buildBlacklistView(blacklist, runningApps), [blacklist, runningApps]);
 
   const renderItem = (item: BlacklistItem) => (
     <label key={item.id.toLowerCase()} className="blacklist-picker-item">

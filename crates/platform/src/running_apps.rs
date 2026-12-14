@@ -204,13 +204,55 @@ mod tests {
 
     #[test]
     fn macos_app_inclusion_rules() {
-        assert!(should_include_macos_app(0, false, 100, 50, "com.apple.Safari"));
-        assert!(!should_include_macos_app(1, false, 100, 50, "com.apple.Safari"));
-        assert!(!should_include_macos_app(2, false, 100, 50, "com.apple.Safari"));
-        assert!(!should_include_macos_app(0, true, 100, 50, "com.apple.Safari"));
-        assert!(!should_include_macos_app(0, false, 0, 50, "com.apple.Safari"));
-        assert!(!should_include_macos_app(0, false, -1, 50, "com.apple.Safari"));
-        assert!(!should_include_macos_app(0, false, 50, 50, "com.apple.Safari"));
+        assert!(should_include_macos_app(
+            0,
+            false,
+            100,
+            50,
+            "com.apple.Safari"
+        ));
+        assert!(!should_include_macos_app(
+            1,
+            false,
+            100,
+            50,
+            "com.apple.Safari"
+        ));
+        assert!(!should_include_macos_app(
+            2,
+            false,
+            100,
+            50,
+            "com.apple.Safari"
+        ));
+        assert!(!should_include_macos_app(
+            0,
+            true,
+            100,
+            50,
+            "com.apple.Safari"
+        ));
+        assert!(!should_include_macos_app(
+            0,
+            false,
+            0,
+            50,
+            "com.apple.Safari"
+        ));
+        assert!(!should_include_macos_app(
+            0,
+            false,
+            -1,
+            50,
+            "com.apple.Safari"
+        ));
+        assert!(!should_include_macos_app(
+            0,
+            false,
+            50,
+            50,
+            "com.apple.Safari"
+        ));
         assert!(!should_include_macos_app(0, false, 100, 50, "   "));
     }
 
@@ -375,14 +417,7 @@ mod tests {
             "explorer.exe"
         ));
         assert!(!should_include_windows_window(
-            true,
-            false,
-            0,
-            0,
-            "Notepad",
-            100,
-            50,
-            "   "
+            true, false, 0, 0, "Notepad", 100, 50, "   "
         ));
         assert!(!should_include_windows_window(
             true,
@@ -402,21 +437,9 @@ mod tests {
             windows_display_name(Some("  Google Chrome  "), "chrome.exe"),
             "Google Chrome"
         );
-        assert_eq!(
-            windows_display_name(Some("   "), "notepad.EXE"),
-            "notepad"
-        );
-        assert_eq!(
-            windows_display_name(None, "Code.Exe"),
-            "Code"
-        );
-        assert_eq!(
-            windows_display_name(None, ".exe"),
-            ".exe"
-        );
-        assert_eq!(
-            windows_display_name(None, "custom-bin"),
-            "custom-bin"
-        );
+        assert_eq!(windows_display_name(Some("   "), "notepad.EXE"), "notepad");
+        assert_eq!(windows_display_name(None, "Code.Exe"), "Code");
+        assert_eq!(windows_display_name(None, ".exe"), ".exe");
+        assert_eq!(windows_display_name(None, "custom-bin"), "custom-bin");
     }
 }
