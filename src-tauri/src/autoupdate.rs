@@ -9,7 +9,7 @@
 //!   the plugin verifies every package against it, and `requireSignedVersion` (tauri.conf.json)
 //!   binds the signature to the announced version, so an old signed package cannot be served as a
 //!   newer one.
-//! - 60 s after start, then every 6 h: check; a newer version is downloaded and verified in the
+//! - 60 s after start, then every hour: check; a newer version is downloaded and verified in the
 //!   background. Then the tray gets 「重启以更新到 x.y.z」 at the top and a notification is shown.
 //!   Not restarting is fine too: quitting from the tray installs it (without restarting). Other
 //!   exits (shutdown, logoff) do not install, so an installer is never killed halfway.
@@ -36,7 +36,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 pub const CHANNEL: Option<&str> = option_env!("QT_UPDATE_CHANNEL");
 const PUBKEY: &str = include_str!("../update-keys/current.pub");
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const INTERVAL: Duration = Duration::from_secs(60 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tray menu id of the 「重启以更新」 entry.
 pub const MENU_ID: &str = "update-install";
