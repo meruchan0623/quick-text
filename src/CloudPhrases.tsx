@@ -1,7 +1,6 @@
 // 团队话术 (docs/cloud-phrases.md §6): the read-only list of the phrase table synced from the phrase
-// server, and its sync settings. Nothing here edits the table: a phrase is viewed, copied into
-// 我的指令 (App's save does that, `onCopy`) or switched off on this computer only. Display rules
-// live in ./lib/cloud.ts.
+// server, and its sync settings. Nothing here edits the table: a phrase is viewed, mapped into
+// 我的指令 (`onMap`) or switched off on this computer only. Display rules live in ./lib/cloud.ts.
 import { useEffect, useRef, useState } from 'react';
 import { describeError, diagnosticText, parseCommandError } from './ipc/errors';
 import type { CloudView } from './ipc/events';
@@ -13,12 +12,13 @@ import {
   ASSET_DOWNLOAD_ERROR,
   AUTO_SYNC_MINUTES,
   autoSyncLabel,
+  canMapPhrase,
   cloudErrorText,
   cloudRows,
   cloudStatusClass,
   cloudStatusNames,
   overriddenIds,
-  phraseCopy,
+  planCloudMapping,
   SETTINGS_ERRORS,
   syncTime,
   triggerText,
@@ -43,6 +43,8 @@ const localOff = (entry: CloudRow['entry']): boolean =>
   entry.disabled_local || entry.status === 'disabled_local';
 
 const isPhrase = (row: CloudRow): row is Phrase => row.rule !== null;
+const isMapped = (entry: CloudRow['entry']): boolean =>
+  entry.mapped === true || entry.status === 'mapped';
 
 /** 结束键 of a phrase: its own keys, the defaults of 我的指令 it inherits, or none. */
 function PhraseEndKeys({
@@ -81,7 +83,7 @@ function StatusTag({ status }: { status: string }) {
 }
 
 /** The picture of an image phrase; one not downloaded yet (or no longer there) says so. */
-function PhraseImage({ asset }: { asset: string }) {
+export function PhraseImage({ asset }: { asset: string }) {
   const [preview, setPreview] = useState<{ asset: string; url: string | null } | null>(null);
   useEffect(() => {
     let current = true;
@@ -111,20 +113,22 @@ function PhraseDetail({
   terminators,
   platform,
   ruleName,
-  canCopy,
-  onCopy,
+  canMap,
+  onMap,
   onClose,
 }: {
   phrase: Phrase;
   terminators: string[];
   platform: string | undefined;
   ruleName: (id: string) => string;
-  canCopy: boolean;
-  onCopy: (row: CloudRow) => void;
+  canMap: boolean;
+  onMap: (rows: CloudRow[]) => Promise<boolean> | boolean;
   onClose: () => void;
 }) {
   const { entry, rule } = phrase;
-  const { reason } = phraseCopy(phrase);
+  const mapped = isMapped(entry);
+  const { reason } = canMapPhrase(phrase);
+  const buttonTip = mapped ? '已映射到「我的指令」' : (reason ?? undefined);
   return (
     <Modal title="查看团队话术" className="overlay" onClose={onClose}>
       <div className="report cloud-detail">
@@ -143,7 +147,7 @@ function PhraseDetail({
             <dt>状态</dt>
             <dd>
               <StatusTag status={entry.status} />
-              <PhraseNote entry={entry} ruleName={ruleName} />
+              <PhraseNote phrase={phrase} ruleName={ruleName} />
             </dd>
             <dt>触发方式</dt>
             <dd>{triggerText(rule)}</dd>
@@ -169,18 +173,20 @@ function PhraseDetail({
           </details>
         </div>
         <div className="modal-footer">
-          <span>{reason === null ? '只读' : `不能复制：${reason}`}</span>
+          <span>
+            {mapped ? '已映射到「我的指令」' : reason === null ? '只读' : `不能映射：${reason}`}
+          </span>
           <button onClick={onClose}>关闭</button>
           <button
             className="primary"
-            disabled={!canCopy || reason !== null}
-            title={reason ?? undefined}
+            disabled={!canMap || mapped || reason !== null}
+            title={buttonTip}
             onClick={() => {
-              onCopy(phrase);
+              void onMap([phrase]);
               onClose();
             }}
           >
-            复制到我的指令
+            {mapped ? '已映射到我的指令' : '映射到我的指令'}
           </button>
         </div>
       </div>
@@ -192,13 +198,15 @@ function PhraseDetail({
  * A note under the status: the 我的指令 rules an active phrase takes the place of, or why a phrase
  * is not in effect.
  */
-function PhraseNote({
-  entry,
-  ruleName,
-}: {
-  entry: CloudRow['entry'];
-  ruleName: (id: string) => string;
-}) {
+function PhraseNote({ phrase, ruleName }: { phrase: Phrase; ruleName: (id: string) => string }) {
+  const { entry, rule } = phrase;
+  if (entry.status === 'mapped') {
+    return (
+      <small className="muted">
+        {!rule.enabled ? '云端已停用 · 由「我的指令」控制' : '由「我的指令」控制'}
+      </small>
+    );
+  }
   const overridden = overriddenIds(entry);
   if (overridden.length > 0)
     return <small className="muted">覆盖我的指令「{overridden.map(ruleName).join('」「')}」</small>;
@@ -285,8 +293,8 @@ export default function CloudPhrases({
   platform,
   terminators,
   ruleName,
-  canCopy,
-  onCopy,
+  canMap,
+  onMap,
   onSync,
   onSetDisabled,
   onRetry,
@@ -298,10 +306,10 @@ export default function CloudPhrases({
   terminators: string[];
   /** Name of a 我的指令 rule by id (「覆盖我的指令」). */
   ruleName: (id: string) => string;
-  /** 我的指令 can be saved now (App's `writable`). */
-  canCopy: boolean;
-  /** Copy a phrase into 我的指令; only what `phraseCopy` allows, checked again there. */
-  onCopy: (row: CloudRow) => void;
+  /** Whether mapping commands can be dispatched now. */
+  canMap: boolean;
+  /** Map one or more phrases into 我的指令 (single or batch). */
+  onMap: (rows: CloudRow[]) => Promise<boolean> | boolean;
   onSync: () => void;
   onSetDisabled: (ids: string[], disabled: boolean) => void;
   onRetry: () => void;
@@ -367,6 +375,16 @@ export default function CloudPhrases({
   const ids = new Set(phrases.map((p) => p.entry.id));
   const chosen = selected.filter((id) => ids.has(id));
   const chosenSet = new Set(chosen);
+  const selectedRows = phrases.filter((p) => chosenSet.has(p.entry.id));
+  const selectedPlan = planCloudMapping(selectedRows);
+  const batchMapTip =
+    chosen.length === 0
+      ? undefined
+      : selectedPlan.toMap.length === 0
+        ? selectedPlan.alreadyMapped.length === selectedRows.length
+          ? '所选团队话术已全部映射到「我的指令」'
+          : (selectedPlan.ineligible[0]?.reason ?? '所选团队话术当前无法映射')
+        : undefined;
   const detail = viewing === null ? null : (phrases.find((p) => p.entry.id === viewing) ?? null);
   return (
     <div className="panel">
@@ -411,6 +429,22 @@ export default function CloudPhrases({
           >
             本机停用
           </button>
+          <span title={batchMapTip}>
+            <button
+              disabled={busy || !canMap || selectedPlan.toMap.length === 0}
+              title={batchMapTip}
+              onClick={() => {
+                void Promise.resolve(onMap(selectedRows)).then((mapped) => {
+                  if (mapped) {
+                    const done = new Set(selectedPlan.toMap.map((r) => r.entry.id));
+                    setSelected((prev) => prev.filter((id) => !done.has(id)));
+                  }
+                });
+              }}
+            >
+              映射到我的指令
+            </button>
+          </span>
         </div>
       </div>
       <div className="table-wrap">
@@ -441,7 +475,9 @@ export default function CloudPhrases({
           <tbody>
             {shown.map((phrase) => {
               const { entry, rule } = phrase;
-              const { reason } = phraseCopy(phrase);
+              const mapped = isMapped(entry);
+              const { reason } = canMapPhrase(phrase);
+              const rowTip = mapped ? '已映射到「我的指令」' : (reason ?? undefined);
               return (
                 <tr
                   key={entry.id}
@@ -498,7 +534,8 @@ export default function CloudPhrases({
                       aria-label={`本机停用 ${rule.match.value}`}
                       type="checkbox"
                       checked={localOff(entry)}
-                      disabled={busy}
+                      disabled={busy || mapped}
+                      title={mapped ? '已映射到「我的指令」，请在「我的指令」中启停' : undefined}
                       onChange={(e) => {
                         onSetDisabled([entry.id], e.target.checked);
                       }}
@@ -506,20 +543,20 @@ export default function CloudPhrases({
                   </td>
                   <td>
                     <StatusTag status={entry.status} />
-                    <PhraseNote entry={entry} ruleName={ruleName} />
+                    <PhraseNote phrase={phrase} ruleName={ruleName} />
                   </td>
                   <td className="row-tools">
                     <button onClick={() => setViewing(entry.id)}>查看</button>
                     {/* The reason on the wrapper too: a disabled button may show no tooltip. */}
-                    <span title={reason ?? undefined}>
+                    <span title={rowTip}>
                       <button
-                        disabled={!canCopy || reason !== null}
-                        title={reason ?? undefined}
+                        disabled={busy || !canMap || mapped || reason !== null}
+                        title={rowTip}
                         onClick={() => {
-                          onCopy(phrase);
+                          void onMap([phrase]);
                         }}
                       >
-                        复制到我的指令
+                        {mapped ? '已映射' : '映射到我的指令'}
                       </button>
                     </span>
                   </td>
@@ -556,8 +593,8 @@ export default function CloudPhrases({
           terminators={terminators}
           platform={platform}
           ruleName={ruleName}
-          canCopy={canCopy}
-          onCopy={onCopy}
+          canMap={canMap}
+          onMap={onMap}
           onClose={() => setViewing(null)}
         />
       )}

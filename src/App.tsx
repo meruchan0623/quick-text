@@ -14,8 +14,6 @@ import {
   Data,
   emptyConfig,
   isRule,
-  keyNames,
-  keys,
   newRule,
   Rule,
   settingsHaveUnsafeNumber,
@@ -25,12 +23,13 @@ import ActionEditor from './ActionEditor';
 import ExportMenu from './ExportMenu';
 import CaptureTemplate from './CaptureTemplate';
 import CloudPhrases, { CloudSettingsSection } from './CloudPhrases';
-import { TerminatorList } from './TerminatorList';
+import MappingEditor from './MappingEditor';
+import { EndKeys, TerminatorList } from './TerminatorList';
 import { useAsk } from './Ask';
 import { Modal } from './Modal';
 import { WindowFrame } from './WindowFrame';
 import { cloudSync, runtimeSync, useCloud, useRuntime } from './ipc/events';
-import type { SafeModeReason } from './ipc/types';
+import type { CloudMapping, CloudMappingBatchPatch, SafeModeReason } from './ipc/types';
 import { liveStatus } from './status';
 import { BannerStack, HistoryList } from './StatusArea';
 import UpdateSection, { AUTO_CHECK_DELAY_MS, updateAvailable, useUpdates } from './UpdateSection';
@@ -51,12 +50,14 @@ import {
 } from './lib/rules';
 import {
   ASSET_DOWNLOAD_ERROR,
+  cloudMappings,
   cloudRuleName,
+  mappingSearchText,
   overridingPhrases,
-  phraseCopy,
+  planCloudMapping,
+  type CloudMappingRow,
   type CloudRow,
 } from './lib/cloud';
-import { unsupportedTerminators } from './lib/terminators';
 import { fixedImeErasure } from './lib/capabilities';
 import { ruleEditDiagnostics } from './lib/numberFields';
 import { describeMatch } from './lib/describe';
@@ -102,55 +103,8 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
     </label>
   );
 }
-const platformNames: Record<string, string> = {
-  windows: 'Windows',
-  macos: 'macOS',
-  linux: 'Linux',
-};
-/**
- * Terminator checkboxes. Keys the platform cannot use are grayed out with a note (S-12); one that
- * an old config already has stays checked and can still be unchecked.
- */
-function EndKeys({
-  value,
-  onChange,
-  platform,
-}: {
-  value: string[];
-  onChange: (v: string[]) => void;
-  platform?: string | undefined;
-}) {
-  const keySet = new Set(value);
-  const unsupported = unsupportedTerminators(platform);
-  const stale = unsupported.some((k) => keySet.has(k));
-  return (
-    <div className="inline end-keys">
-      {keys.map((k) => {
-        const off = unsupported.includes(k);
-        return (
-          <label key={k} className={off ? 'unsupported' : undefined}>
-            <input
-              type="checkbox"
-              checked={keySet.has(k)}
-              disabled={off && !keySet.has(k)}
-              onChange={(e) =>
-                onChange(e.target.checked ? [...value, k] : value.filter((i) => i !== k))
-              }
-            />
-            {keyNames[k]}
-          </label>
-        );
-      })}
-      {unsupported.length > 0 && (
-        <small className="muted">
-          {unsupported.map((k) => keyNames[k] ?? k).join('、')}：
-          {platformNames[platform ?? ''] ?? platform} 上暂不支持
-          {stale && '；已勾选的不会触发指令，可以取消勾选'}
-        </small>
-      )}
-    </div>
-  );
-}
+const MAP_KEY_PREFIX = 'map:';
+const mapKey = (cloudId: string) => `${MAP_KEY_PREFIX}${cloudId}`;
 
 export default function App({
   updateCheckDelayMs = usesMock ? null : AUTO_CHECK_DELAY_MS,
@@ -169,6 +123,7 @@ export default function App({
     [group, setGroup] = useState('全部'),
     [selected, setSelected] = useState<string[]>([]),
     [editing, setEditingState] = useState<Rule | null>(null),
+    [editingMappingId, setEditingMappingId] = useState<string | null>(null),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState('正在连接桌面引擎…'),
     [error, setError] = useState(''),
@@ -725,29 +680,62 @@ export default function App({
       op,
     );
   };
-  const selectedSet = new Set(selected);
-  // Rules the UI can show and edit. Any other entry (one the backend could not read, B-43, or one
-  // this UI cannot edit safely even if the backend runs it) is listed read-only and written back in
-  // place as the value received, which within the IPC number contract (docs/ipc-contract-0.4.md
-  // §6) is the same value; so are keys this version does not know.
   const readable = config.rules.filter(isRule);
   const unreadable = unreadableEntries(config.rules);
+  const mappingRows = cloudMappings(cloud.state);
+  const editingMappingRow =
+    editingMappingId === null
+      ? null
+      : (mappingRows.find((m) => m.entry.mapping.cloud_id === editingMappingId) ?? null);
   const ruleNames = new Map<string, string>(readable.map((r) => [r.id, r.match.value || r.id]));
-  // A team phrase runs as `cloud:<id>` (§4); its name comes from the phrase table.
+  // A team phrase runs as `cloud:<id>` (§4); its name comes from the phrase table or mapping.
   const ruleName = (id: string) => ruleNames.get(id) ?? cloudRuleName(id, cloud.state) ?? id;
-  // 我的指令 rules that an active team phrase takes the place of (「被团队话术覆盖」).
-  const overridden = overridingPhrases(subscribed);
+  // 我的指令 rules that an active team phrase or mapping takes the place of (「被团队话术覆盖」).
+  const overridden = overridingPhrases(cloud.state);
   // An empty group is listed, counted and filtered as 「默认」 (F-04).
-  const groupCounts = countByGroup(config.rules);
+  const groupCounts = countByGroup([...config.rules, ...mappingRows.map((m) => m.entry.mapping)]);
   const groups = ['全部', ...groupCounts.keys()];
+  const totalMineCount = config.rules.length + mappingRows.length;
+  const activeSelectionSet = new Set([
+    ...readable.map((r) => r.id),
+    ...mappingRows.map((m) => mapKey(m.entry.mapping.cloud_id)),
+  ]);
+  const effectiveSelected = selected.filter((id) => activeSelectionSet.has(id));
+  const selectedSet = new Set(effectiveSelected);
+  const selectedPersonalIds = effectiveSelected.filter((id) => !id.startsWith(MAP_KEY_PREFIX));
+  const selectedMappingIds = effectiveSelected
+    .filter((id) => id.startsWith(MAP_KEY_PREFIX))
+    .map((id) => id.slice(MAP_KEY_PREFIX.length));
   const needle = search.toLowerCase();
-  const rows = readable
-    .filter(
-      (r) =>
-        (group === '全部' || groupKey(r.group) === group) &&
-        ruleSearchText(r).toLowerCase().includes(needle),
-    )
-    .sort((a, b) => a.match.value.localeCompare(b.match.value));
+  type MineRow =
+    | { kind: 'personal'; key: string; abbr: string; rule: Rule }
+    | { kind: 'mapping'; key: string; abbr: string; row: CloudMappingRow };
+  const rows: MineRow[] = [
+    ...readable
+      .filter(
+        (r) =>
+          (group === '全部' || groupKey(r.group) === group) &&
+          ruleSearchText(r).toLowerCase().includes(needle),
+      )
+      .map((rule): MineRow => ({
+        kind: 'personal',
+        key: rule.id,
+        abbr: rule.match.value,
+        rule,
+      })),
+    ...mappingRows
+      .filter(
+        (row) =>
+          (group === '全部' || groupKey(row.entry.mapping.group) === group) &&
+          mappingSearchText(row).toLowerCase().includes(needle),
+      )
+      .map((row): MineRow => ({
+        kind: 'mapping',
+        key: mapKey(row.entry.mapping.cloud_id),
+        abbr: row.entry.mapping.match_value,
+        row,
+      })),
+  ].sort((a, b) => a.abbr.localeCompare(b.abbr));
   const unreadableRows =
     group === '全部'
       ? unreadable.filter((u) => `无法读取的规则 ${u.id ?? ''}`.toLowerCase().includes(needle))
@@ -777,27 +765,62 @@ export default function App({
       '指令已保存并立即生效',
     );
   /**
-   * 「复制到我的指令」: a new rule (its defaults, a new id, enabled) with only what `phraseCopy`
-   * lets through of a team phrase: fixed text or a picture, never the phrase as it came from the server. Checked
-   * here, where it is written, whatever the button offered. Saved into 我的指令 like any rule change
-   * (`save`: the same readiness, one write at a time, the revision checked). While the phrase is
-   * active the team phrase wins over its copy (§4 overrides): the copy runs once the phrase is
-   * switched off on this computer, and the message says so.
+   * 「映射到我的指令」: maps one or more team phrases by `cloud_id` without copying their action body.
    */
-  const copyPhrase = (row: CloudRow) => {
-    const { copy, reason } = phraseCopy(row);
-    // Taken now: the change may be made again later (see `save`), with the same copy.
-    const rule: Rule | null = copy && { ...newRule(platform), ...clone(copy) };
-    return run(
-      async () => {
-        if (rule === null) throw new Error(reason ?? '这条团队话术不能复制。');
-        await save((c) => ({ ...c, rules: [...c.rules, rule] }));
-      },
-      row.entry.status === 'active'
-        ? `已复制「${copy?.match.value ?? ''}」到我的指令；团队话术那条启用期间以团队话术为准`
-        : `已复制「${copy?.match.value ?? ''}」到我的指令`,
-    );
+  const mapPhrases = async (inputRows: CloudRow[]): Promise<boolean> => {
+    const plan = planCloudMapping(inputRows);
+    if (plan.toMap.length === 0) {
+      const reason =
+        plan.alreadyMapped.length > 0
+          ? '所选团队话术已映射到「我的指令」'
+          : (plan.ineligible[0]?.reason ?? '所选团队话术当前无法映射');
+      setError(reason);
+      return false;
+    }
+    const skipped = plan.alreadyMapped.length + plan.ineligible.length;
+    if (inputRows.length > 1 && skipped > 0) {
+      const parts: string[] = [];
+      if (plan.alreadyMapped.length > 0) parts.push(`${plan.alreadyMapped.length} 条已映射`);
+      if (plan.ineligible.length > 0) parts.push(`${plan.ineligible.length} 条无法映射`);
+      const ok = await confirmAction({
+        title: `映射到我的指令`,
+        detail: `已选 ${inputRows.length} 条：可新增映射 ${plan.toMap.length} 条，跳过 ${parts.join('、')}，是否继续？`,
+        confirm: '继续映射',
+      });
+      if (!ok) return false;
+    }
+    let ok = false;
+    await cloudRun(async () => {
+      await cloudSyncer.mapRules(plan.toMap.map((r) => r.entry.id));
+      ok = true;
+      if (inputRows.length === 1) {
+        const first = plan.toMap[0];
+        const abbr = first ? first.rule?.match.value || first.entry.id : '';
+        setMessage(`已将「${abbr}」映射到我的指令`);
+      } else {
+        setMessage(
+          skipped > 0
+            ? `已映射 ${plan.toMap.length} 条到我的指令，跳过 ${skipped} 条`
+            : `已映射 ${plan.toMap.length} 条团队话术到我的指令`,
+        );
+      }
+    });
+    return ok;
   };
+  const unmapPhrases = (ids: string[]) =>
+    cloudRun(async () => {
+      await cloudSyncer.unmapRules(ids);
+      setMessage(ids.length === 1 ? '已取消团队话术映射' : `已取消 ${ids.length} 条团队话术映射`);
+    });
+  const saveMapping = async (mapping: CloudMapping) => {
+    setError('');
+    await cloudSyncer.updateMapping(mapping);
+    setMessage('团队映射已保存并立即生效');
+  };
+  const batchUpdateMappings = (ids: string[], patch: CloudMappingBatchPatch) =>
+    cloudRun(async () => {
+      await cloudSyncer.batchUpdateMappings(ids, patch);
+    });
   // Team phrase commands write prefs, not the config: none of `write` applies. Nor do they hold
   // `busy`: a sync may run to its 15-second timeout, and pausing must stay possible meanwhile.
   const cloudRun = async (fn: () => Promise<void>) => {
@@ -837,7 +860,7 @@ export default function App({
         aria-pressed={!teamView}
         onClick={() => setManageView('mine')}
       >
-        我的指令<small>{config.rules.length}</small>
+        我的指令<small>{totalMineCount}</small>
       </button>
       <button
         className={teamView ? 'active' : ''}
@@ -1076,8 +1099,8 @@ export default function App({
             platform={platform}
             terminators={config.globals.terminators}
             ruleName={(id) => ruleNames.get(id) ?? id}
-            canCopy={writable}
-            onCopy={(row) => void copyPhrase(row)}
+            canMap={cloud.status === 'ready'}
+            onMap={(selectedRows) => mapPhrases(selectedRows)}
             onSync={() => void syncPhrases()}
             onSetDisabled={(ids, disabled) => void disablePhrases(ids, disabled)}
             onRetry={() => void cloudSyncer.refresh()}
@@ -1147,61 +1170,114 @@ export default function App({
               </div>
               <div className="batch">
                 <span>
-                  共 {config.rules.length} 条
+                  共 {totalMineCount} 条
                   {unreadable.length > 0 && `（${unreadable.length} 条无法读取）`} · 已选{' '}
-                  {selected.length} 条
+                  {effectiveSelected.length} 条
                 </span>
                 <button
-                  disabled={!writable || !selected.length}
-                  onClick={() =>
-                    mutate((rs) =>
-                      rs.map((r) => (selectedSet.has(r.id) ? { ...r, enabled: true } : r)),
-                    )
+                  disabled={
+                    !effectiveSelected.length ||
+                    (selectedPersonalIds.length > 0 && !writable) ||
+                    cloud.pending !== null
                   }
+                  onClick={() => {
+                    if (selectedPersonalIds.length > 0) {
+                      const personalSet = new Set(selectedPersonalIds);
+                      void mutate((rs) =>
+                        rs.map((r) => (personalSet.has(r.id) ? { ...r, enabled: true } : r)),
+                      );
+                    }
+                    if (selectedMappingIds.length > 0) {
+                      void batchUpdateMappings(selectedMappingIds, { enabled: true });
+                    }
+                  }}
                 >
                   启用
                 </button>
                 <button
-                  disabled={!writable || !selected.length}
-                  onClick={() =>
-                    mutate((rs) =>
-                      rs.map((r) => (selectedSet.has(r.id) ? { ...r, enabled: false } : r)),
-                    )
+                  disabled={
+                    !effectiveSelected.length ||
+                    (selectedPersonalIds.length > 0 && !writable) ||
+                    cloud.pending !== null
                   }
+                  onClick={() => {
+                    if (selectedPersonalIds.length > 0) {
+                      const personalSet = new Set(selectedPersonalIds);
+                      void mutate((rs) =>
+                        rs.map((r) => (personalSet.has(r.id) ? { ...r, enabled: false } : r)),
+                      );
+                    }
+                    if (selectedMappingIds.length > 0) {
+                      void batchUpdateMappings(selectedMappingIds, { enabled: false });
+                    }
+                  }}
                 >
                   停用
                 </button>
                 <button
-                  disabled={!writable || !selected.length}
+                  disabled={
+                    !effectiveSelected.length ||
+                    (selectedPersonalIds.length > 0 && !writable) ||
+                    cloud.pending !== null
+                  }
                   onClick={async () => {
                     const g = await askValue({
-                      title: `把所选 ${selected.length} 条指令移到哪个分组？`,
+                      title: `把所选 ${effectiveSelected.length} 条指令移到哪个分组？`,
                       confirm: '移动',
                       input: { label: '分组名称', value: '默认' },
                     });
-                    if (g)
-                      void mutate((rs) =>
-                        rs.map((r) => (selectedSet.has(r.id) ? { ...r, group: g } : r)),
-                      );
+                    if (g) {
+                      if (selectedPersonalIds.length > 0) {
+                        const personalSet = new Set(selectedPersonalIds);
+                        void mutate((rs) =>
+                          rs.map((r) => (personalSet.has(r.id) ? { ...r, group: g } : r)),
+                        );
+                      }
+                      if (selectedMappingIds.length > 0) {
+                        void batchUpdateMappings(selectedMappingIds, { group: g });
+                      }
+                    }
                   }}
                 >
                   移至分组
                 </button>
                 <button
                   className="danger"
-                  disabled={!writable || !selected.length}
+                  disabled={
+                    !effectiveSelected.length ||
+                    (selectedPersonalIds.length > 0 && !writable) ||
+                    cloud.pending !== null
+                  }
                   onClick={async () => {
+                    const onlyMappings =
+                      selectedPersonalIds.length === 0 && selectedMappingIds.length > 0;
+                    const detail = onlyMappings
+                      ? '仅从「我的指令」移除映射，不会影响团队话术本身。'
+                      : selectedMappingIds.length > 0
+                        ? `将删除 ${selectedPersonalIds.length} 条个人指令并取消 ${selectedMappingIds.length} 条团队映射（不影响云端团队话术）。`
+                        : '确认后立即生效。';
                     if (
                       await confirmAction({
-                        title: `删除所选 ${selected.length} 条指令？`,
-                        detail: '确认后立即生效。',
-                        confirm: '删除',
+                        title: onlyMappings
+                          ? `取消所选 ${selectedMappingIds.length} 条团队映射？`
+                          : `删除所选 ${effectiveSelected.length} 条指令？`,
+                        detail,
+                        confirm: onlyMappings ? '取消映射' : '删除',
                       })
-                    )
-                      void mutate((rs) => rs.filter((r) => !selectedSet.has(r.id)));
+                    ) {
+                      if (selectedPersonalIds.length > 0) {
+                        const personalSet = new Set(selectedPersonalIds);
+                        void mutate((rs) => rs.filter((r) => !personalSet.has(r.id)));
+                      }
+                      if (selectedMappingIds.length > 0) {
+                        void unmapPhrases(selectedMappingIds);
+                      }
+                    }
                   }}
                 >
-                  删除
+                  {selectedPersonalIds.length === 0 && selectedMappingIds.length > 0
+                    ? '取消映射'
+                    : '删除'}
                 </button>
               </div>
             </div>
@@ -1213,8 +1289,10 @@ export default function App({
                       <input
                         aria-label="全选"
                         type="checkbox"
-                        checked={!!rows.length && rows.every((r) => selectedSet.has(r.id))}
-                        onChange={(e) => setSelected(e.target.checked ? rows.map((r) => r.id) : [])}
+                        checked={!!rows.length && rows.every((r) => selectedSet.has(r.key))}
+                        onChange={(e) =>
+                          setSelected(e.target.checked ? rows.map((r) => r.key) : [])
+                        }
                       />
                     </th>
                     <th>缩写词</th>
@@ -1228,93 +1306,202 @@ export default function App({
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r) => (
-                    <tr
-                      key={r.id}
-                      className={!r.enabled ? 'disabled-row' : ''}
-                      onDoubleClick={() => openEditor(clone(r))}
-                    >
-                      <td>
-                        <input
-                          aria-label={`选择 ${r.match.value}`}
-                          type="checkbox"
-                          checked={selectedSet.has(r.id)}
-                          onChange={(e) =>
-                            setSelected(
-                              e.target.checked
-                                ? [...selected, r.id]
-                                : selected.filter((i) => i !== r.id),
-                            )
-                          }
-                        />
-                      </td>
-                      <td>
-                        <strong>{r.match.value}</strong>
-                        <span className="markers">
-                          {r.ignore_case && <i>Aa</i>}
-                          {r.trigger_mode === 'immediate' && <i>即时</i>}
-                          {r.match.kind === 'regex' && <i>正则</i>}
-                          {overridden.has(r.id) && (
-                            <i
-                              className="overridden"
-                              title={`团队话术「${(overridden.get(r.id) ?? []).join('」「')}」优先`}
-                            >
-                              被团队话术覆盖
-                            </i>
-                          )}
-                        </span>
-                      </td>
-                      <td>
-                        {r.trigger_mode === 'immediate' ? (
-                          '即时'
-                        ) : (
-                          <TerminatorList
-                            keys={r.terminator?.keys ?? config.globals.terminators}
-                            platform={platform}
-                          />
-                        )}
-                        {!r.terminator && r.trigger_mode !== 'immediate' && (
-                          <small className="muted">继承</small>
-                        )}
-                      </td>
-                      <td>{r.description || '—'}</td>
-                      <td>{groupKey(r.group)}</td>
-                      <td>{actionLabel(r.action)}</td>
-                      <td className="summary">{summarizeAction(r.action)}</td>
-                      <td>
-                        <input
-                          aria-label={`停用 ${r.match.value}`}
-                          type="checkbox"
-                          checked={!r.enabled}
-                          disabled={!writable}
-                          onChange={(e) => {
-                            const off = e.target.checked;
-                            void mutate((rs) =>
-                              rs.map((x) => (x.id === r.id ? { ...x, enabled: !off } : x)),
-                            );
-                          }}
-                        />
-                      </td>
-                      <td className="row-tools">
-                        <button onClick={() => openEditor(clone(r))}>编辑</button>
-                        <button
-                          className="danger"
-                          disabled={!writable}
-                          onClick={async () => {
-                            if (
-                              await confirmAction({
-                                title: `删除指令“${r.match.value}”？`,
-                                confirm: '删除',
-                              })
-                            )
-                              void mutate((rs) => rs.filter((x) => x.id !== r.id));
-                          }}
+                  {rows.map((item) => {
+                    if (item.kind === 'mapping') {
+                      const { entry, sourceRule } = item.row;
+                      const m = entry.mapping;
+                      const rowDisabled = !m.enabled || entry.status === 'source_unavailable';
+                      return (
+                        <tr
+                          key={item.key}
+                          className={rowDisabled ? 'disabled-row' : ''}
+                          onDoubleClick={() => setEditingMappingId(m.cloud_id)}
                         >
-                          删除
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                          <td>
+                            <input
+                              aria-label={`选择 ${m.match_value}`}
+                              type="checkbox"
+                              checked={selectedSet.has(item.key)}
+                              onChange={(e) =>
+                                setSelected(
+                                  e.target.checked
+                                    ? [...effectiveSelected, item.key]
+                                    : effectiveSelected.filter((i) => i !== item.key),
+                                )
+                              }
+                            />
+                          </td>
+                          <td>
+                            <strong>{m.match_value}</strong>
+                            <span className="markers">
+                              {m.ignore_case && <i>Aa</i>}
+                              {m.trigger_mode === 'immediate' && <i>即时</i>}
+                              <i className="cloud-mapped" title="来自团队话术映射，正文随团队同步">
+                                团队映射
+                              </i>
+                              {entry.status === 'source_unavailable' && (
+                                <i
+                                  className="mapping-unavailable"
+                                  title={entry.problem ?? '来源团队话术已不可用'}
+                                >
+                                  来源失效
+                                </i>
+                              )}
+                              {entry.status === 'invalid' && (
+                                <i
+                                  className="mapping-invalid"
+                                  title={entry.problem ?? '当前无法使用'}
+                                >
+                                  无法使用
+                                </i>
+                              )}
+                            </span>
+                          </td>
+                          <td>
+                            {m.trigger_mode === 'immediate' ? (
+                              '即时'
+                            ) : (
+                              <TerminatorList
+                                keys={m.terminator?.keys ?? config.globals.terminators}
+                                platform={platform}
+                              />
+                            )}
+                            {!m.terminator && m.trigger_mode !== 'immediate' && (
+                              <small className="muted">继承</small>
+                            )}
+                          </td>
+                          <td>{m.description || '—'}</td>
+                          <td>{groupKey(m.group)}</td>
+                          <td>{sourceRule ? actionLabel(sourceRule.action) : '—'}</td>
+                          <td className="summary">
+                            {sourceRule
+                              ? summarizeAction(sourceRule.action)
+                              : (entry.problem ?? '来源失效')}
+                          </td>
+                          <td>
+                            <input
+                              aria-label={`停用 ${m.match_value}`}
+                              type="checkbox"
+                              checked={!m.enabled}
+                              disabled={cloud.pending !== null}
+                              onChange={(e) => {
+                                void batchUpdateMappings([m.cloud_id], {
+                                  enabled: !e.target.checked,
+                                });
+                              }}
+                            />
+                          </td>
+                          <td className="row-tools">
+                            <button onClick={() => setEditingMappingId(m.cloud_id)}>编辑</button>
+                            <button
+                              className="danger"
+                              disabled={cloud.pending !== null}
+                              onClick={async () => {
+                                if (
+                                  await confirmAction({
+                                    title: `取消映射「${m.match_value}」？`,
+                                    detail: '仅从「我的指令」移除映射，不会影响团队话术本身。',
+                                    confirm: '取消映射',
+                                  })
+                                )
+                                  void unmapPhrases([m.cloud_id]);
+                              }}
+                            >
+                              取消映射
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    }
+                    const r = item.rule;
+                    return (
+                      <tr
+                        key={item.key}
+                        className={!r.enabled ? 'disabled-row' : ''}
+                        onDoubleClick={() => openEditor(clone(r))}
+                      >
+                        <td>
+                          <input
+                            aria-label={`选择 ${r.match.value}`}
+                            type="checkbox"
+                            checked={selectedSet.has(item.key)}
+                            onChange={(e) =>
+                              setSelected(
+                                e.target.checked
+                                  ? [...effectiveSelected, item.key]
+                                  : effectiveSelected.filter((i) => i !== item.key),
+                              )
+                            }
+                          />
+                        </td>
+                        <td>
+                          <strong>{r.match.value}</strong>
+                          <span className="markers">
+                            {r.ignore_case && <i>Aa</i>}
+                            {r.trigger_mode === 'immediate' && <i>即时</i>}
+                            {r.match.kind === 'regex' && <i>正则</i>}
+                            {overridden.has(r.id) && (
+                              <i
+                                className="overridden"
+                                title={`团队话术「${(overridden.get(r.id) ?? []).join('」「')}」优先`}
+                              >
+                                被团队话术覆盖
+                              </i>
+                            )}
+                          </span>
+                        </td>
+                        <td>
+                          {r.trigger_mode === 'immediate' ? (
+                            '即时'
+                          ) : (
+                            <TerminatorList
+                              keys={r.terminator?.keys ?? config.globals.terminators}
+                              platform={platform}
+                            />
+                          )}
+                          {!r.terminator && r.trigger_mode !== 'immediate' && (
+                            <small className="muted">继承</small>
+                          )}
+                        </td>
+                        <td>{r.description || '—'}</td>
+                        <td>{groupKey(r.group)}</td>
+                        <td>{actionLabel(r.action)}</td>
+                        <td className="summary">{summarizeAction(r.action)}</td>
+                        <td>
+                          <input
+                            aria-label={`停用 ${r.match.value}`}
+                            type="checkbox"
+                            checked={!r.enabled}
+                            disabled={!writable}
+                            onChange={(e) => {
+                              const off = e.target.checked;
+                              void mutate((rs) =>
+                                rs.map((x) => (x.id === r.id ? { ...x, enabled: !off } : x)),
+                              );
+                            }}
+                          />
+                        </td>
+                        <td className="row-tools">
+                          <button onClick={() => openEditor(clone(r))}>编辑</button>
+                          <button
+                            className="danger"
+                            disabled={!writable}
+                            onClick={async () => {
+                              if (
+                                await confirmAction({
+                                  title: `删除指令“${r.match.value}”？`,
+                                  confirm: '删除',
+                                })
+                              )
+                                void mutate((rs) => rs.filter((x) => x.id !== r.id));
+                            }}
+                          >
+                            删除
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {unreadableRows.map((u) => (
                     <tr key={`unreadable-${u.index}`} className="unreadable-row">
                       <td />
@@ -1844,6 +2031,37 @@ export default function App({
             </div>
           </div>
         </Modal>
+      )}
+      {editingMappingRow && (
+        <MappingEditor
+          key={editingMappingRow.entry.mapping.cloud_id}
+          row={editingMappingRow}
+          groups={groups}
+          defaultTerminators={config.globals.terminators}
+          platform={platform}
+          busy={cloud.pending !== null}
+          confirmDiscard={() =>
+            confirmAction({
+              title: '放弃未保存的改动？',
+              detail: '这条映射的改动还没有保存，关闭后会丢失。',
+              confirm: '放弃改动',
+            })
+          }
+          onSave={saveMapping}
+          onUnmap={async (cloudId) => {
+            if (
+              await confirmAction({
+                title: `取消映射「${editingMappingRow.entry.mapping.match_value}」？`,
+                detail: '仅从「我的指令」移除映射，不会影响团队话术本身。',
+                confirm: '取消映射',
+              })
+            ) {
+              await unmapPhrases([cloudId]);
+              setEditingMappingId(null);
+            }
+          }}
+          onClose={() => setEditingMappingId(null)}
+        />
       )}
       {askDialog}
     </div>

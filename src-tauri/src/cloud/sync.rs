@@ -24,7 +24,8 @@
 use super::{
     cache, cache_source, code,
     fetch::{self, FetchLimits, Fetched},
-    now_rfc3339, CloudCache, CloudSettingsInput, CloudState, SyncError, SyncStatus,
+    now_rfc3339, CloudCache, CloudMappingBatchPatch, CloudSettingsInput, CloudState, SyncError,
+    SyncStatus,
 };
 use crate::{
     app_state::Managed,
@@ -37,8 +38,9 @@ use crate::{
 };
 use parking_lot::{Condvar, Mutex};
 use quicker_domain::{
-    cloud_image_assets, cloud_table_from_value, strip_utf8_bom, verify_asset, CloudRuleStatus,
-    CloudTable, CloudTableError, Diagnostic, SourceSpan, ASSET_MISSING, CLOUD_MAX_RULES,
+    cloud_image_assets, cloud_table_from_value, precheck_cloud_rule, strip_utf8_bom,
+    validate_cloud_mapping, verify_asset, CloudMapping, CloudRuleStatus, CloudTable,
+    CloudTableError, Diagnostic, SourceSpan, ASSET_MISSING, CLOUD_MAX_RULES,
 };
 use reqwest::Url;
 use serde_json::Value;
@@ -852,6 +854,215 @@ pub fn set_rules_disabled(
         disabled,
         total_disabled = s.cloud.prefs.disabled_ids.len(),
         "team phrases switched on this computer"
+    );
+    Ok(s.cloud_state())
+}
+
+/// Maps readable, admitted team phrases (`ids` without the `cloud:` prefix) into「我的指令」
+/// (`app.cloud.mappings`), idempotently and without copying the action body. Allowed in safe mode.
+pub fn map_rules(
+    store: &Managed,
+    hub: &CloudSync,
+    ids: Vec<String>,
+) -> Result<CloudState, CommandError> {
+    let mut requested = Vec::new();
+    let mut seen_req = BTreeSet::new();
+    for id in ids {
+        if !id.trim().is_empty() && seen_req.insert(id.clone()) {
+            requested.push(id);
+        }
+    }
+    let _settings = hub.settings.lock();
+    let (dir, table, personal_ids) = {
+        let s = store.lock();
+        (
+            s.dir().to_path_buf(),
+            s.cloud.table().cloned(),
+            s.personal_rule_id_strings(),
+        )
+    };
+    let personal_refs: BTreeSet<&str> = personal_ids.iter().map(String::as_str).collect();
+    let assets = |asset: &str| assets::contains(&dir, asset);
+    let mut additions: Vec<CloudMapping> = Vec::new();
+    if let Some(table) = table.as_ref() {
+        for id in &requested {
+            if let Some(source) = table.rules.iter().find(|r| &r.id == id) {
+                if precheck_cloud_rule(source, &personal_refs, &assets).is_none() {
+                    additions.push(CloudMapping {
+                        cloud_id: source.id.clone(),
+                        enabled: true,
+                        group: source.group.clone(),
+                        description: source.description.clone(),
+                        ignore_case: source.ignore_case,
+                        match_value: source.match_spec.value.clone(),
+                        trigger_mode: source.trigger_mode,
+                        terminator: source.terminator.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let mut stored = vec![];
+    prefs::update_prefs(&dir, |prefs| {
+        let mut cloud = prefs.app.cloud.clone().unwrap_or_default();
+        let before = cloud.mappings.len();
+        let mut existing: BTreeSet<String> =
+            cloud.mappings.iter().map(|m| m.cloud_id.clone()).collect();
+        for mapping in &additions {
+            if existing.insert(mapping.cloud_id.clone()) {
+                cloud.mappings.push(mapping.clone());
+            }
+        }
+        stored.clone_from(&cloud.mappings);
+        let changed = cloud.mappings.len() != before;
+        if changed {
+            prefs.app.cloud = Some(cloud);
+        }
+        changed
+    })?;
+    let mut s = store.lock();
+    s.cloud.prefs.mappings = stored;
+    s.apply_engine();
+    s.report_cloud();
+    tracing::info!(
+        event = "cloud.rules_mapped",
+        requested = requested.len(),
+        total_mappings = s.cloud.prefs.mappings.len(),
+        "team phrases mapped to personal list"
+    );
+    Ok(s.cloud_state())
+}
+
+/// Removes mappings for `ids` (`cloud_id` without `cloud:` prefix). Does not affect cloud phrases.
+pub fn unmap_rules(
+    store: &Managed,
+    hub: &CloudSync,
+    ids: Vec<String>,
+) -> Result<CloudState, CommandError> {
+    let ids: BTreeSet<String> = ids.into_iter().filter(|id| !id.trim().is_empty()).collect();
+    let _settings = hub.settings.lock();
+    let dir = store.lock().dir().to_path_buf();
+    let mut stored = vec![];
+    prefs::update_prefs(&dir, |prefs| {
+        let mut cloud = prefs.app.cloud.clone().unwrap_or_default();
+        let before = cloud.mappings.len();
+        cloud.mappings.retain(|m| !ids.contains(&m.cloud_id));
+        stored.clone_from(&cloud.mappings);
+        let changed = cloud.mappings.len() != before;
+        if changed {
+            prefs.app.cloud = Some(cloud);
+        }
+        changed
+    })?;
+    let mut s = store.lock();
+    s.cloud.prefs.mappings = stored;
+    s.apply_engine();
+    s.report_cloud();
+    tracing::info!(
+        event = "cloud.rules_unmapped",
+        count = ids.len(),
+        total_mappings = s.cloud.prefs.mappings.len(),
+        "team phrase mappings removed"
+    );
+    Ok(s.cloud_state())
+}
+
+/// Updates one existing mapping's editable local fields (trigger, group, description, enabled).
+pub fn update_mapping(
+    store: &Managed,
+    hub: &CloudSync,
+    mapping: CloudMapping,
+) -> Result<CloudState, CommandError> {
+    validate_cloud_mapping(&mapping).map_err(CommandError::validation)?;
+    let _settings = hub.settings.lock();
+    let dir = store.lock().dir().to_path_buf();
+    let mut found = false;
+    let mut stored = vec![];
+    prefs::update_prefs(&dir, |prefs| {
+        let mut cloud = prefs.app.cloud.clone().unwrap_or_default();
+        let mut changed = false;
+        if let Some(slot) = cloud
+            .mappings
+            .iter_mut()
+            .find(|m| m.cloud_id == mapping.cloud_id)
+        {
+            found = true;
+            if *slot != mapping {
+                *slot = mapping.clone();
+                changed = true;
+            }
+        }
+        stored.clone_from(&cloud.mappings);
+        if changed {
+            prefs.app.cloud = Some(cloud);
+        }
+        changed
+    })?;
+    if !found {
+        return Err(CommandError::validation(vec![Diagnostic::error(
+            "not_found",
+            "映射记录不存在，可能已被取消映射",
+            SourceSpan::default(),
+        )
+        .at("mapping.cloud_id")]));
+    }
+    let mut s = store.lock();
+    s.cloud.prefs.mappings = stored;
+    s.apply_engine();
+    s.report_cloud();
+    tracing::info!(
+        event = "cloud.mapping_updated",
+        total_mappings = s.cloud.prefs.mappings.len(),
+        "team phrase mapping updated"
+    );
+    Ok(s.cloud_state())
+}
+
+/// Batch updates `enabled` and/or `group` on existing mappings matching `ids`.
+pub fn batch_update_mappings(
+    store: &Managed,
+    hub: &CloudSync,
+    ids: Vec<String>,
+    patch: CloudMappingBatchPatch,
+) -> Result<CloudState, CommandError> {
+    let ids: BTreeSet<String> = ids.into_iter().filter(|id| !id.trim().is_empty()).collect();
+    let _settings = hub.settings.lock();
+    let dir = store.lock().dir().to_path_buf();
+    let mut stored = vec![];
+    prefs::update_prefs(&dir, |prefs| {
+        let mut cloud = prefs.app.cloud.clone().unwrap_or_default();
+        let mut changed = false;
+        for m in &mut cloud.mappings {
+            if !ids.contains(&m.cloud_id) {
+                continue;
+            }
+            if let Some(enabled) = patch.enabled {
+                if m.enabled != enabled {
+                    m.enabled = enabled;
+                    changed = true;
+                }
+            }
+            if let Some(group) = &patch.group {
+                if &m.group != group {
+                    m.group.clone_from(group);
+                    changed = true;
+                }
+            }
+        }
+        stored.clone_from(&cloud.mappings);
+        if changed {
+            prefs.app.cloud = Some(cloud);
+        }
+        changed
+    })?;
+    let mut s = store.lock();
+    s.cloud.prefs.mappings = stored;
+    s.apply_engine();
+    s.report_cloud();
+    tracing::info!(
+        event = "cloud.mappings_batch_updated",
+        count = ids.len(),
+        "team phrase mappings batch updated"
     );
     Ok(s.cloud_state())
 }

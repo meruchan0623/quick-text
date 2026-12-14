@@ -879,7 +879,7 @@ fn a_sync_reports_its_start_and_its_end() {
         keys.sort();
         keys
     };
-    assert_eq!(keys(&payload), ["rules", "settings", "status"]);
+    assert_eq!(keys(&payload), ["mappings", "rules", "settings", "status"]);
     assert_eq!(
         keys(&payload["settings"]),
         ["auto_sync_minutes", "base_url", "enabled", "has_key"]
@@ -898,7 +898,7 @@ fn a_sync_reports_its_start_and_its_end() {
     );
     assert_eq!(
         keys(&payload["rules"][0]),
-        ["disabled_local", "id", "rule", "status"]
+        ["disabled_local", "id", "mapped", "rule", "status"]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1553,6 +1553,197 @@ fn in_safe_mode_images_download_and_nothing_runs() {
     let state = run(&store, &hub, Trigger::Manual);
     assert_eq!(state.rules[0].status, CloudRuleStatus::Active);
     assert!(crate::assets::contains(&dir, &asset));
+    assert!(engine_is_personal(&store));
+    assert!(engine_ids(&store).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn map_rules_batch_is_idempotent_persists_and_survives_restart() {
+    let dir = temp_dir();
+    let store = load(&dir);
+    let mut disabled_remote = phrase("r-off", "roff", "off body");
+    disabled_remote["enabled"] = Value::Bool(false);
+    let mut bad_regex = phrase("r-bad", "(ab", "bad");
+    bad_regex["match"]["kind"] = Value::String("regex".into());
+    let server = FakeServer::start(vec![ok(
+        "\"v1\"",
+        &table(
+            1,
+            vec![
+                phrase("a", "aa", "hello a"),
+                disabled_remote,
+                bad_regex,
+                phrase("b", "bb", "hello b"),
+            ],
+        ),
+    )]);
+    let hub = hub();
+    apply_settings(&store, &hub, settings(&server.base_url(), Some("k"))).unwrap();
+    run(&store, &hub, Trigger::Manual);
+    // Map a, r-off, r-bad (invalid, skipped), missing (skipped), and duplicate a.
+    let state = sync::map_rules(
+        &store,
+        &hub,
+        vec![
+            "a".into(),
+            "r-off".into(),
+            "r-bad".into(),
+            "missing".into(),
+            "a".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(state.mappings.len(), 2);
+    assert_eq!(state.mappings[0].mapping.cloud_id, "a");
+    assert_eq!(state.mappings[1].mapping.cloud_id, "r-off");
+    assert_eq!(state.rules[0].status, CloudRuleStatus::Mapped);
+    assert!(state.rules[0].mapped);
+    assert_eq!(state.rules[1].status, CloudRuleStatus::Mapped);
+    assert!(state.rules[1].mapped);
+    assert_eq!(engine_ids(&store), ["cloud:b", "cloud:a", "cloud:r-off"]);
+
+    // Reload from disk.
+    drop(store);
+    let reloaded = load(&dir);
+    assert_eq!(reloaded.lock().cloud_state().mappings.len(), 2);
+    assert_eq!(engine_ids(&reloaded), ["cloud:b", "cloud:a", "cloud:r-off"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn update_batch_and_unmap_rules_control_engine_and_overrides() {
+    let dir = temp_dir();
+    let store = load(&dir);
+    publish(
+        &store,
+        vec![
+            personal_rule("p-orig", "aa"),
+            personal_rule("p-new", "custom"),
+        ],
+    );
+    let server = FakeServer::start(vec![ok(
+        "\"v1\"",
+        &table(1, vec![phrase("a", "aa", "cloud body")]),
+    )]);
+    let hub = hub();
+    apply_settings(&store, &hub, settings(&server.base_url(), Some("k"))).unwrap();
+    run(&store, &hub, Trigger::Manual);
+
+    // Before mapping: cloud rule overrides p-orig.
+    assert_eq!(engine_ids(&store), ["p-new", "cloud:a"]);
+
+    sync::map_rules(&store, &hub, vec!["a".into()]).unwrap();
+    let mut updated = store.lock().cloud_state().mappings[0].mapping.clone();
+    updated.match_value = "custom".into();
+    updated.group = "自定义".into();
+    let state = sync::update_mapping(&store, &hub, updated.clone()).unwrap();
+    assert_eq!(state.mappings[0].overrides, ["p-new"]);
+    assert_eq!(engine_ids(&store), ["p-orig", "cloud:a"]);
+
+    // Validation failure on empty match_value.
+    let mut invalid = updated.clone();
+    invalid.match_value = "".into();
+    assert!(sync::update_mapping(&store, &hub, invalid).is_err());
+
+    // Batch disable mapping restores p-new.
+    let state = sync::batch_update_mappings(
+        &store,
+        &hub,
+        vec!["a".into()],
+        crate::cloud::CloudMappingBatchPatch {
+            enabled: Some(false),
+            group: Some("新分组".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(state.mappings[0].status, CloudMappingStatus::Disabled);
+    assert_eq!(state.mappings[0].mapping.group, "新分组");
+    assert_eq!(engine_ids(&store), ["p-orig", "p-new"]);
+
+    // Unmap restores original cloud rule overriding p-orig.
+    let state = sync::unmap_rules(&store, &hub, vec!["a".into()]).unwrap();
+    assert!(state.mappings.is_empty());
+    assert_eq!(engine_ids(&store), ["p-new", "cloud:a"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mapping_tracks_cloud_sync_updates_and_preserves_unavailable_on_delete_or_unsubscribe() {
+    let dir = temp_dir();
+    let store = load(&dir);
+    let server = FakeServer::start(vec![
+        ok("\"v1\"", &table(1, vec![phrase("a", "aa", "v1 body")])),
+        ok("\"v2\"", &table(2, vec![phrase("a", "aa", "v2 body")])),
+        ok("\"v3\"", &table(3, vec![])),
+        ok("\"v4\"", &table(4, vec![phrase("a", "aa", "v4 restored")])),
+    ]);
+    let hub = hub();
+    apply_settings(&store, &hub, settings(&server.base_url(), Some("k"))).unwrap();
+    run(&store, &hub, Trigger::Manual);
+    sync::map_rules(&store, &hub, vec!["a".into()]).unwrap();
+
+    // Sync v2 updates body in engine automatically.
+    run(&store, &hub, Trigger::Manual);
+    let compiled = store.lock().engine.compiled.lock().unwrap().clone();
+    assert_eq!(
+        compiled.rule("cloud:a").unwrap().action,
+        Action::Text {
+            method: OutputMethod::Paste,
+            source: ContentSource::inline("v2 body")
+        }
+    );
+
+    // Sync v3 deletes "a" on server: mapping stays as SourceUnavailable and is removed from engine.
+    let state = run(&store, &hub, Trigger::Manual);
+    assert_eq!(state.mappings.len(), 1);
+    assert_eq!(
+        state.mappings[0].status,
+        CloudMappingStatus::SourceUnavailable
+    );
+    assert!(engine_ids(&store).is_empty());
+
+    // Sync v4 restores "a": mapping automatically recovers Active.
+    let state = run(&store, &hub, Trigger::Manual);
+    assert_eq!(state.mappings[0].status, CloudMappingStatus::Active);
+    assert_eq!(engine_ids(&store), ["cloud:a"]);
+
+    // Unsubscribe keeps mapping as SourceUnavailable and removes from engine.
+    let mut off = settings(&server.base_url(), None);
+    off.enabled = false;
+    let state = apply_settings(&store, &hub, off).unwrap();
+    assert_eq!(
+        state.mappings[0].status,
+        CloudMappingStatus::SourceUnavailable
+    );
+    assert!(engine_ids(&store).is_empty());
+
+    // Switch base_url also preserves mapping as SourceUnavailable.
+    let state = apply_settings(&store, &hub, settings("https://other.example.com", None)).unwrap();
+    assert_eq!(state.mappings.len(), 1);
+    assert_eq!(
+        state.mappings[0].status,
+        CloudMappingStatus::SourceUnavailable
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mapping_works_in_safe_mode_without_running_engine() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("active.json"), b"{").unwrap();
+    let store = load(&dir);
+    let server = FakeServer::start(vec![ok(
+        "\"v1\"",
+        &table(1, vec![phrase("a", "aa", "body")]),
+    )]);
+    let hub = hub();
+    apply_settings(&store, &hub, settings(&server.base_url(), Some("k"))).unwrap();
+    run(&store, &hub, Trigger::Manual);
+
+    let state = sync::map_rules(&store, &hub, vec!["a".into()]).unwrap();
+    assert_eq!(state.mappings.len(), 1);
+    assert_eq!(state.mappings[0].status, CloudMappingStatus::Active);
     assert!(engine_is_personal(&store));
     assert!(engine_ids(&store).is_empty());
     std::fs::remove_dir_all(dir).unwrap();

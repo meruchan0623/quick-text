@@ -3,9 +3,10 @@
 //! snake_case like the other 0.4 commands.
 use crate::{
     app_state::Managed,
-    cloud::{self, CloudSettingsInput, CloudState, CloudSync, Trigger},
+    cloud::{self, CloudMappingBatchPatch, CloudSettingsInput, CloudState, CloudSync, Trigger},
     error::CommandError,
 };
+use quicker_domain::CloudMapping;
 use tauri::{AppHandle, Manager, State};
 
 #[tauri::command(rename_all = "snake_case")]
@@ -56,4 +57,41 @@ pub fn set_cloud_rules_disabled(
     hub: State<CloudSync>,
 ) -> Result<CloudState, CommandError> {
     cloud::set_rules_disabled(&store, &hub, ids, disabled)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn map_cloud_rules(
+    ids: Vec<String>,
+    store: State<Managed>,
+    hub: State<CloudSync>,
+) -> Result<CloudState, CommandError> {
+    cloud::map_rules(&store, &hub, ids)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn unmap_cloud_rules(
+    ids: Vec<String>,
+    store: State<Managed>,
+    hub: State<CloudSync>,
+) -> Result<CloudState, CommandError> {
+    cloud::unmap_rules(&store, &hub, ids)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn update_cloud_mapping(
+    mapping: CloudMapping,
+    store: State<Managed>,
+    hub: State<CloudSync>,
+) -> Result<CloudState, CommandError> {
+    cloud::update_mapping(&store, &hub, mapping)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn batch_update_cloud_mappings(
+    ids: Vec<String>,
+    patch: CloudMappingBatchPatch,
+    store: State<Managed>,
+    hub: State<CloudSync>,
+) -> Result<CloudState, CommandError> {
+    cloud::batch_update_mappings(&store, &hub, ids, patch)
 }

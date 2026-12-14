@@ -59,8 +59,12 @@
 //! | `cloud.disabled_cleaned` | info | locally disabled team phrase ids that match no phrase of the table were dropped after a successful sync; `count` |
 //! | `cloud.disabled_cleanup_failed` | warn | those stale ids could not be dropped (prefs not written); error |
 //! | `cloud.loaded` | info | team phrases loaded from the cache at startup; `enabled`, cached `revision`, `rules`, `active` |
+//! | `cloud.mapping_updated` | info | `update_cloud_mapping`; `total_mappings`; never phrase content |
+//! | `cloud.mappings_batch_updated` | info | `batch_update_cloud_mappings`; `count`; never phrase content |
 //! | `cloud.prefs_unavailable` | warn | prefs.json could not be read at startup; team phrase sync stays off for this run; error |
 //! | `cloud.rules_disabled` | info | `set_cloud_rules_disabled`; `count` of ids, `disabled`, `total_disabled`; never phrase content |
+//! | `cloud.rules_mapped` | info | `map_cloud_rules`; `requested`, `total_mappings`; never phrase content |
+//! | `cloud.rules_unmapped` | info | `unmap_cloud_rules`; `count`, `total_mappings`; never phrase content |
 //! | `cloud.scheduler_start_failed` | error | the team phrase sync thread did not start; only manual syncs run |
 //! | `cloud.settings` | info | `set_cloud_settings`; `enabled`, `has_key`, `auto_sync_minutes`, whether the server address changed (`source_changed`); never the key |
 //! | `cloud.sync` | info | a team phrase sync ended: `trigger`, `outcome` (`updated`, `not_modified`, `discarded` when the settings changed during the download), `revision`, `rules`, `active`, `unreadable`, the diagnostic codes of invalid phrases (`invalid_codes`), `elapsed_ms`; never the key, triggers or phrase bodies |

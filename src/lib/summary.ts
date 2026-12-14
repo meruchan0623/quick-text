@@ -26,11 +26,14 @@ export interface RuleSummary {
 export function ruleSummary(config: Config, cloud: CloudState | null): RuleSummary {
   const rules = completeConfig(config).rules.filter(isReadableRule);
   const subscribed = cloud?.settings.enabled ? cloud : null;
-  // An active team phrase takes the place of the 我的指令 rules with its abbreviation (§4).
+  const mappings = cloud?.mappings ?? [];
+  // An active team phrase or mapping takes the place of the 我的指令 rules with its abbreviation (§4).
   const overridden = overridingPhrases(subscribed);
   const mine = {
-    active: rules.filter((r) => r.enabled && !overridden.has(r.id)).length,
-    total: rules.length,
+    active:
+      rules.filter((r) => r.enabled && !overridden.has(r.id)).length +
+      mappings.filter((m) => m.status === 'active').length,
+    total: rules.length + mappings.length,
   };
   const team =
     subscribed === null

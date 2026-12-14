@@ -542,7 +542,7 @@ describe('team phrases (docs/cloud-phrases.md §5)', () => {
     // The phrase with a personal rule's abbreviation wins and lists the rule it replaces.
     expect(state.rules[5]?.overrides).toEqual(['mock-rule-2']);
     expect(state.rules.filter((r) => r.overrides !== undefined).length).toBe(1);
-    expect(state.rules[6]?.problem).toMatch(/正则表达式/);
+    expect(state.rules[6]?.problem).toMatch(/正则/);
     expect(state.rules.map((r) => r.disabled_local)).toEqual([
       false,
       false,
@@ -701,5 +701,69 @@ describe('team phrases (docs/cloud-phrases.md §5)', () => {
   it('reads the preview switch', () => {
     expect(mockOptionsFromQuery('?mock-cloud=error')).toEqual({ cloud: 'error' });
     expect(mockOptionsFromQuery('?mock-cloud=bogus')).toEqual({});
+  });
+
+  it('supports mapping, editing, batch updating, unmapping, and source_unavailable', async () => {
+    const backend = new MockBackend({ rules: 3, cloud: 'sample' });
+    use(backend);
+    // Map active (mock-cloud-1), disabled_remote (mock-cloud-4), disabled_local (mock-cloud-5),
+    // invalid (mock-cloud-7, skipped), missing (skipped), and duplicate mock-cloud-1 (idempotent).
+    const mapped = await invoke<CloudState>('map_cloud_rules', {
+      ids: [
+        'mock-cloud-1',
+        'mock-cloud-4',
+        'mock-cloud-5',
+        'mock-cloud-7',
+        'missing',
+        'mock-cloud-1',
+      ],
+    });
+    expect(mapped.mappings?.map((m) => m.mapping.cloud_id)).toEqual([
+      'mock-cloud-1',
+      'mock-cloud-4',
+      'mock-cloud-5',
+    ]);
+    expect(mapped.rules[0]).toMatchObject({ status: 'mapped', mapped: true });
+    expect(mapped.rules[3]).toMatchObject({ status: 'mapped', mapped: true });
+    expect(mapped.rules[4]).toMatchObject({ status: 'mapped', mapped: true });
+
+    // Validation failure on empty match_value.
+    const first = mapped.mappings?.[0]?.mapping;
+    if (!first) throw new Error('missing first mapping');
+    await expect(
+      invoke('update_cloud_mapping', { mapping: { ...first, match_value: '' } }),
+    ).rejects.toMatchObject({ code: 'validation' });
+
+    // Edit trigger to override personal mock-rule-2 (;s2).
+    const updated = await invoke<CloudState>('update_cloud_mapping', {
+      mapping: { ...first, match_value: ';s2', group: '分组A' },
+    });
+    expect(updated.mappings?.[0]).toMatchObject({
+      status: 'active',
+      overrides: ['mock-rule-2'],
+    });
+    expect(updated.mappings?.[0]?.mapping.group).toBe('分组A');
+
+    // Batch disable.
+    const batched = await invoke<CloudState>('batch_update_cloud_mappings', {
+      ids: ['mock-cloud-1', 'mock-cloud-4'],
+      patch: { enabled: false },
+    });
+    expect(batched.mappings?.[0]?.status).toBe('disabled');
+    expect(batched.mappings?.[1]?.status).toBe('disabled');
+
+    // Unsubscribe preserves mappings as source_unavailable.
+    const unsub = await invoke<CloudState>('set_cloud_settings', {
+      settings: { enabled: false, base_url: 'https://cs.example.com', auto_sync_minutes: 30 },
+    });
+    expect(unsub.mappings).toHaveLength(3);
+    expect(unsub.mappings?.every((m) => m.status === 'source_unavailable')).toBe(true);
+
+    // Unmap removes only requested ids.
+    const unmapped = await invoke<CloudState>('unmap_cloud_rules', { ids: ['mock-cloud-1'] });
+    expect(unmapped.mappings?.map((m) => m.mapping.cloud_id)).toEqual([
+      'mock-cloud-4',
+      'mock-cloud-5',
+    ]);
   });
 });

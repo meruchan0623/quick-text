@@ -4543,54 +4543,86 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     expect(container.querySelectorAll('tbody tr')).toHaveLength(3);
   });
 
-  it('copies a phrase into 我的指令 with one save under a new id', async () => {
+  it('maps a phrase into 我的指令 with one map_cloud_rules call without copying action', async () => {
     const mounted = await mountCloud();
     const { backend, container } = mounted;
     await switchTo(mounted, '团队话术');
-    await clickIn(mounted, cloudRow(container, 'tnh') ?? null, '复制到我的指令');
-    await waitFor(mounted, () => expect(backend.active.revision).toBe(2));
-    const saves = callsOf(backend, 'save_config');
-    expect(saves).toHaveLength(1);
-    expect((saves[0]?.args.config as { revision: number }).revision).toBe(1);
-    const copies = backend.active.rules.filter(isRule).filter((r) => r.match.value === 'tnh');
-    expect(copies).toHaveLength(1);
-    const [copy] = copies;
-    const phrase = backend.cloudCache?.rules[0];
-    expect(copy?.id).not.toBe(phrase?.id);
-    expect(copy?.id).toMatch(/^[0-9a-f-]{36}$/);
-    expect({ ...copy, id: '' }).toEqual({ ...phrase, id: '' });
-    // The phrase is still in effect and takes the copy's place (§4): both lists say so, and the
-    // message says how to get the copy to run.
+    await clickIn(mounted, cloudRow(container, 'tnh') ?? null, '映射到我的指令');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(1));
+    expect(callsOf(backend, 'save_config')).toEqual([]);
+    expect(callsOf(backend, 'map_cloud_rules')).toHaveLength(1);
+    expect(backend.cloudPrefs.mappings[0]).toMatchObject({
+      cloud_id: 'mock-cloud-1',
+      enabled: true,
+      match_value: 'tnh',
+    });
     await waitFor(mounted, () =>
-      expect(cloudRow(container, 'tnh')?.textContent).toContain('覆盖我的指令'),
+      expect(cloudRow(container, 'tnh')?.querySelector('.cloud-status')?.textContent).toBe(
+        '已映射',
+      ),
     );
-    expect(cloudRow(container, 'tnh')?.querySelector('.cloud-status')?.textContent).toBe('生效');
-    expect(statusText(container)).toContain('已复制「tnh」到我的指令');
-    expect(statusText(container)).toContain('团队话术那条启用期间以团队话术为准');
+    expect(statusText(container)).toContain('已将「tnh」映射到我的指令');
     await switchTo(mounted, '我的指令');
     const row = [...container.querySelectorAll('tbody tr')].find(
       (tr) => tr.querySelector('strong')?.textContent === 'tnh',
     );
-    expect(row?.querySelector('.overridden')).not.toBeNull();
+    expect(row?.textContent).toContain('团队映射');
+    expect(row?.querySelector('.overridden')).toBeNull();
   });
 
-  it('copies an image phrase with its picture, keeping nothing else of the action', async () => {
-    const asset = `${'a'.repeat(64)}.png`;
-    const mounted = await mountCloud(
-      {},
-      withPhrase({
-        id: 'mock-cloud-image',
-        match: { kind: 'literal', value: 'timg' },
-        action: { type: 'image', asset, name: '二维码.png' },
-      }),
-    );
+  it('supports batch mapping with mixed selection confirmation and edits mapping trigger', async () => {
+    const mounted = await mountCloud();
     const { backend, container } = mounted;
+    // Map mock-cloud-1 first so batch has 1 already-mapped + 1 mappable + 1 invalid.
+    await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1'] });
     await switchTo(mounted, '团队话术');
-    expect(cloudRow(container, 'timg')?.textContent).toContain('二维码.png');
-    await clickIn(mounted, cloudRow(container, 'timg') ?? null, '复制到我的指令');
-    await waitFor(mounted, () => expect(backend.active.revision).toBe(2));
-    const copy = backend.active.rules.filter(isRule).find((r) => r.match.value === 'timg');
-    expect(copy?.action).toEqual({ type: 'image', asset, name: '二维码.png' });
+    await waitFor(mounted, () =>
+      expect(cloudRow(container, 'tnh')?.querySelector('.cloud-status')?.textContent).toBe(
+        '已映射',
+      ),
+    );
+    await mounted.act(() => {
+      container.querySelector<HTMLInputElement>('input[aria-label="选择 tnh"]')?.click();
+      container.querySelector<HTMLInputElement>('input[aria-label="选择 tjs"]')?.click();
+      container.querySelector<HTMLInputElement>('input[aria-label="选择 (DD[0-9"]')?.click();
+    });
+    await clickIn(mounted, container.querySelector('.batch'), '映射到我的指令');
+    await clickIn(mounted, dialog(container, '映射到我的指令'), '继续映射');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(2));
+    expect(statusText(container)).toContain('已映射 1 条到我的指令，跳过 2 条');
+
+    // Switch to 我的指令, edit mock-cloud-2 trigger to ;s2 (overrides personal ;s2) and group.
+    await switchTo(mounted, '我的指令');
+    const mappedRow = [...container.querySelectorAll('tbody tr')].find(
+      (tr) => tr.querySelector('strong')?.textContent === 'tjs',
+    );
+    expect(mappedRow).toBeDefined();
+    await clickIn(mounted, mappedRow ?? null, '编辑');
+    const editor = container.querySelector('dialog[aria-label="编辑团队映射"]');
+    expect(editor).not.toBeNull();
+    expect(editor?.textContent).toContain('来自团队话术，只读');
+    const abbrInput = editor?.querySelector<HTMLInputElement>('input[placeholder="例如 /hello"]');
+    if (!abbrInput) throw new Error('missing abbr input');
+    await type(mounted, abbrInput, ';s2');
+    await clickIn(mounted, editor, '保存');
+    await waitFor(mounted, () =>
+      expect(container.querySelector('dialog[aria-label="编辑团队映射"]')).toBeNull(),
+    );
+    expect(backend.cloudPrefs.mappings[1]?.match_value).toBe(';s2');
+
+    // Batch disable and unmap the mapping row.
+    const editedRow = [...container.querySelectorAll('tbody tr')].find(
+      (tr) =>
+        tr.querySelector('strong')?.textContent === ';s2' && tr.textContent.includes('团队映射'),
+    );
+    await mounted.act(() => {
+      editedRow?.querySelector<HTMLInputElement>('input[aria-label="选择 ;s2"]')?.click();
+    });
+    await clickIn(mounted, container.querySelector('.batch'), '停用');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings[1]?.enabled).toBe(false));
+    await clickIn(mounted, container.querySelector('.batch'), '取消映射');
+    await clickIn(mounted, dialog(container, '取消所选 1 条团队映射？'), '取消映射');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(1));
   });
 
   /** Add `phrase` to the synced table, after the sample's own (as the server would send it). */
@@ -4603,63 +4635,20 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
         backend.cloudCache?.rules.push({ ...structuredClone(base), ...phrase });
     };
 
-  const copyButton = (container: HTMLElement, abbreviation: string) =>
+  const mapButton = (container: HTMLElement, abbreviation: string) =>
     [...(cloudRow(container, abbreviation)?.querySelectorAll('button') ?? [])].find(
-      (b) => b.textContent === '复制到我的指令',
+      (b) => b.textContent === '映射到我的指令' || b.textContent === '已映射',
     );
 
-  it('copies only the safe fields of a phrase, into a new enabled rule', async () => {
-    const mounted = await mountCloud(
-      {},
-      withPhrase({
-        id: 'mock-cloud-hostile',
-        enabled: false,
-        match: { kind: 'literal', value: 'thost' },
-        terminator: { keys: ['enter', 'semicolon'], consume: false },
-        ime_erasure: 'backspace',
-        action: { type: 'text', method: 'keys', source: { type: 'inline', value: '固定文字' } },
-        parameter: { type: 'fixed', value: 'p' },
-        notification: { enabled: true, message: '提示' },
-        future_field: { run: 'calc.exe' },
-      }),
-    );
-    const { backend, container } = mounted;
-    await switchTo(mounted, '团队话术');
-    expect(cloudRow(container, 'thost')?.textContent).toContain('云端已停用');
-    await mounted.act(() => copyButton(container, 'thost')?.click());
-    await waitFor(mounted, () => expect(backend.active.revision).toBe(2));
-    const saved = backend.active.rules.filter(isRule).find((r) => r.match.value === 'thost');
-    expect(saved).toEqual({
-      id: expect.stringMatching(/^[0-9a-f-]{36}$/) as unknown,
-      enabled: true,
-      group: '问候',
-      description: '开场问候（示例）',
-      ignore_case: false,
-      match: { kind: 'literal', value: 'thost' },
-      trigger_mode: 'terminator',
-      terminator: { keys: ['semicolon'], consume: false },
-      ime_erasure: null,
-      action: { type: 'text', method: 'keys', source: { type: 'inline', value: '固定文字' } },
-      parameter: { type: 'default_match' },
-      notification: { enabled: false, message: '' },
-    });
-  });
-
-  it('never copies a refused action or text that reads this computer, whatever is clicked', async () => {
+  it('never maps a refused action or text that reads this computer, whatever is clicked', async () => {
     const mounted = await mountCloud(
       {},
       withPhrase(
         {
-          // Enabled on the server; the merge refuses it (invalid), but the rule still reaches the UI.
-          id: 'mock-cloud-open',
+          id: 'mock-cloud-bad-regex',
           enabled: true,
           match: { kind: 'regex', value: '(bad' },
-          action: {
-            type: 'open',
-            target: 'cmd.exe',
-            args: ['/c', 'calc'],
-            working_directory: null,
-          },
+          action: { type: 'text', method: 'paste', source: { type: 'inline', value: 'x' } },
         },
         {
           id: 'mock-cloud-clip',
@@ -4678,66 +4667,60 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
       '无法使用',
     );
     for (const [abbreviation, why] of [
-      ['(bad', '无法使用'],
-      ['tclip', '剪贴板'],
+      ['(bad', '正则'],
+      ['tclip', '团队话术只输出固定文字'],
     ] as const) {
-      const copy = copyButton(container, abbreviation);
-      expect(copy?.disabled, abbreviation).toBe(true);
-      expect(copy?.title).toContain(why);
-      // The handler refuses on its own, as App checks again where it writes.
-      await callHandler(mounted, copy, 'onClick');
+      const btn = mapButton(container, abbreviation);
+      expect(btn?.disabled, abbreviation).toBe(true);
+      expect(btn?.title).toContain(why);
+      await callHandler(mounted, btn, 'onClick');
       await settle(mounted);
       expect(container.querySelector('.alert.error')?.textContent).toContain(why);
     }
-    expect(callsOf(backend, 'save_config')).toEqual([]);
-    expect(backend.active.rules.filter(isRule)).toHaveLength(3);
+    expect(callsOf(backend, 'map_cloud_rules')).toEqual([]);
+    expect(backend.cloudPrefs.mappings).toHaveLength(0);
   });
 
-  it('refuses a copy based on a stale revision without overwriting the newer one', async () => {
+  it('marks mapping as source_unavailable when cloud deletes source or unsubscribes', async () => {
     const mounted = await mountCloud();
     const { backend, container } = mounted;
-    await switchTo(mounted, '团队话术');
-    // Published elsewhere, not yet read by this window.
-    backend.publishExternally((c) => {
-      c.enabled = false;
-    });
-    await clickIn(mounted, cloudRow(container, 'tnh') ?? null, '复制到我的指令');
+    await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1'] });
+    await switchTo(mounted, '我的指令');
     await waitFor(mounted, () =>
-      expect(container.querySelector('.alert.error')?.textContent).toMatch(/设置已在别处更新/),
+      expect(
+        [...container.querySelectorAll('tbody tr')].some((tr) =>
+          tr.textContent.includes('团队映射'),
+        ),
+      ).toBe(true),
     );
-    expect(backend.active.enabled).toBe(false);
-    expect(backend.active.rules.filter(isRule).some((r) => r.match.value === 'tnh')).toBe(false);
+
+    // Server removes mock-cloud-1 on next sync -> 来源失效.
+    backend.cloudServer.table.rules = backend.cloudServer.table.rules.filter(
+      (r) => r.id !== 'mock-cloud-1',
+    );
+    await mounted.act(async () => {
+      await backend.handle('sync_cloud_now');
+    });
+    await waitFor(mounted, () =>
+      expect(
+        [...container.querySelectorAll('tbody tr')].some((tr) =>
+          tr.textContent.includes('来源失效'),
+        ),
+      ).toBe(true),
+    );
+    expect(backend.cloudPrefs.mappings).toHaveLength(1);
   });
 
-  it('offers no copy before the config is read, nor in safe mode', async () => {
-    const failed = await mount({ cloud: 'sample' }, (backend) => {
-      backend.failures.set('load_state', '桌面引擎没有响应');
-    });
-    await waitFor(failed, () => expect(button(failed.container, '团队话术8')).toBeDefined());
-    await switchTo(failed, '团队话术');
-    const copies = () =>
-      [...failed.container.querySelectorAll('button')].filter(
-        (b) => b.textContent === '复制到我的指令',
-      );
-    expect(copies().length).toBeGreaterThan(0);
-    expect(copies().every((b) => b.disabled)).toBe(true);
-    // Not writes of the config: a sync and local switches stay usable.
-    expect(button(failed.container, '立即同步')?.disabled).toBe(false);
-    await callHandler(failed, copies()[0], 'onClick');
-    await settle(failed);
-    expect(callsOf(failed.backend, 'save_config')).toEqual([]);
-    const alerts = [...failed.container.querySelectorAll('.alert.error')].map((a) => a.textContent);
-    expect(alerts.join('\n')).toContain('还没有读取到当前配置');
-
+  it('allows mapping in safe mode since mappings live in prefs', async () => {
     const safe = await mount({ cloud: 'sample', safeMode: 'crash_loop' });
     await waitFor(safe, () => expect(statusText(safe.container)).toContain('已连接'));
     await switchTo(safe, '团队话术');
-    const safeCopies = () =>
-      [...safe.container.querySelectorAll('button')].filter(
-        (b) => b.textContent === '复制到我的指令',
+    const maps = () =>
+      [...safe.container.querySelectorAll<HTMLButtonElement>('tbody button')].filter(
+        (b) => b.textContent === '映射到我的指令',
       );
-    await waitFor(safe, () => expect(safeCopies().length).toBeGreaterThan(0));
-    expect(safeCopies().every((b) => b.disabled)).toBe(true);
+    await waitFor(safe, () => expect(maps().length).toBeGreaterThan(0));
+    expect(maps().some((b) => !b.disabled)).toBe(true);
   });
 
   it('syncs now and switches a phrase off on this computer, without holding the engine buttons', async () => {

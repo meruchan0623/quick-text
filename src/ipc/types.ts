@@ -229,7 +229,10 @@ export interface ImageAsset {
 export const CLOUD_STATE_EVENT = 'cloud-state';
 
 /** Open in practice like every union here: a newer backend may add statuses. */
-export type CloudRuleStatus = 'active' | 'disabled_remote' | 'disabled_local' | 'invalid';
+export type CloudRuleStatus =
+  'active' | 'mapped' | 'disabled_remote' | 'disabled_local' | 'invalid';
+
+export type CloudMappingStatus = 'active' | 'disabled' | 'source_unavailable' | 'invalid';
 
 /** The sync settings as the backend shows them: the key is write-only, only `has_key` is read. */
 export interface CloudSettings {
@@ -275,6 +278,10 @@ export interface CloudRuleEntry {
   status: CloudRuleStatus;
   /** Whether this computer switched it off (`disabled_ids`), whatever `status` says. */
   disabled_local: boolean;
+  /** Whether this phrase is mapped into 我的指令. */
+  mapped?: boolean;
+  /** For unmapped disabled phrases that fail admission: why it cannot be mapped, in Chinese. */
+  map_problem?: string;
   /**
    * With `active`: the ids of the 我的指令 rules with the same abbreviation. The phrase takes their
    * place: while it is active they do not trigger.
@@ -284,8 +291,36 @@ export interface CloudRuleEntry {
   problem?: string;
 }
 
+export interface CloudMapping {
+  cloud_id: string;
+  enabled: boolean;
+  group: string;
+  description: string;
+  ignore_case: boolean;
+  match_value: string;
+  trigger_mode: 'terminator' | 'immediate';
+  terminator: { keys: string[]; consume: boolean } | null;
+}
+
+export interface CloudMappingEntry {
+  mapping: CloudMapping;
+  status: CloudMappingStatus;
+  /** The latest cloud rule when available; omitted when source_unavailable. */
+  source_rule?: unknown;
+  /** With `active`: personal rule ids overridden by this mapping's trigger. */
+  overrides?: string[];
+  /** Why it is unavailable or invalid, in Chinese for the user. */
+  problem?: string;
+}
+
+export interface CloudMappingBatchPatch {
+  enabled?: boolean;
+  group?: string;
+}
+
 export interface CloudState {
   settings: CloudSettings;
   status: CloudStatus;
   rules: CloudRuleEntry[];
+  mappings?: CloudMappingEntry[];
 }

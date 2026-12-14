@@ -13,6 +13,8 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { errorText, isMissingCommand } from './errors';
 import { invoke, isBackendUnavailable, listen, type Transport, type Unlisten } from './transport';
 import type {
+  CloudMapping,
+  CloudMappingBatchPatch,
   CloudSettingsInput,
   CloudState,
   EngineState,
@@ -488,7 +490,7 @@ export function useRuntime(sync: RuntimeSync = runtimeSync()): RuntimeView {
 // installed, since its request was sent; one dropped that way is covered by the event that came.
 
 /** What a team phrase command of this window is doing; one at a time. */
-export type CloudCommand = 'settings' | 'sync' | 'disabled';
+export type CloudCommand = 'settings' | 'sync' | 'disabled' | 'mapping';
 
 export interface CloudView {
   /**
@@ -599,6 +601,26 @@ export class CloudSync {
   /** set_cloud_rules_disabled, by the table's own ids (no `cloud:` prefix). */
   setDisabled(ids: string[], disabled: boolean): Promise<CloudState> {
     return this.#command('disabled', 'set_cloud_rules_disabled', { ids, disabled });
+  }
+
+  /** map_cloud_rules, by the table's own ids (no `cloud:` prefix). */
+  mapRules(ids: string[]): Promise<CloudState> {
+    return this.#command('mapping', 'map_cloud_rules', { ids });
+  }
+
+  /** unmap_cloud_rules, by the table's own ids (no `cloud:` prefix). */
+  unmapRules(ids: string[]): Promise<CloudState> {
+    return this.#command('mapping', 'unmap_cloud_rules', { ids });
+  }
+
+  /** update_cloud_mapping: edits one mapped phrase's local trigger/metadata/enabled fields. */
+  updateMapping(mapping: CloudMapping): Promise<CloudState> {
+    return this.#command('mapping', 'update_cloud_mapping', { mapping });
+  }
+
+  /** batch_update_cloud_mappings: bulk enable/disable or move mapped phrases to a group. */
+  batchUpdateMappings(ids: string[], patch: CloudMappingBatchPatch): Promise<CloudState> {
+    return this.#command('mapping', 'batch_update_cloud_mappings', { ids, patch });
   }
 
   async #command(

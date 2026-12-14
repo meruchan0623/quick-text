@@ -1,12 +1,26 @@
 // Team phrases (docs/cloud-phrases.md): display rules for the read-only phrase table synced from the
 // phrase server, as pure functions. The components are in ../CloudPhrases.tsx.
-import type { CloudError, CloudRuleEntry, CloudState } from '../ipc/types';
+import type {
+  CloudError,
+  CloudMapping,
+  CloudMappingEntry,
+  CloudRuleEntry,
+  CloudState,
+} from '../ipc/types';
 import { actionLabel } from '../model';
-import { completeRules, isReadableRule, summarizeAction, type ReadableRule } from './rules';
+import {
+  completeRules,
+  groupKey,
+  isReadableRule,
+  summarizeAction,
+  type ReadableRule,
+} from './rules';
 import { isImageAsset, isRecord } from './ruleShape';
 
 /** The engine's rule id of a team phrase is its table id with this prefix (§4). */
 export const CLOUD_PREFIX = 'cloud:';
+export const CLOUD_MAX_TRIGGER_CHARS = 64;
+export const CLOUD_MAX_BODY_CHARS = 20_000;
 
 /** The 自动同步间隔 choices (§2), in minutes; 0 is manual only. */
 export const AUTO_SYNC_MINUTES: readonly number[] = [0, 15, 30, 60, 120, 240];
@@ -21,6 +35,7 @@ export const autoSyncLabel = (minutes: number): string =>
 /** 状态 column, one per CloudRuleStatus (§4); a newer status reads 「其他（…）」. */
 export const cloudStatusNames: Readonly<Record<string, string>> = {
   active: '生效',
+  mapped: '已映射',
   disabled_remote: '云端已停用',
   disabled_local: '本机停用',
   invalid: '无法使用',
@@ -116,8 +131,8 @@ export function overriddenIds(entry: CloudRow['entry']): string[] {
 }
 
 /**
- * 我的指令 rules that an active team phrase takes the place of, by personal rule id: the names of
- * the phrases that cover each one, for 「被团队话术覆盖」.
+ * 我的指令 rules that an active team phrase or active mapping takes the place of, by personal rule
+ * id: the names of the phrases that cover each one, for 「被团队话术覆盖」.
  */
 export function overridingPhrases(state: CloudState | null): Map<string, string[]> {
   const result = new Map<string, string[]>();
@@ -125,16 +140,29 @@ export function overridingPhrases(state: CloudState | null): Map<string, string[
     for (const id of overriddenIds(row.entry))
       result.set(id, [...(result.get(id) ?? []), phraseName(row)]);
   }
+  for (const m of state?.mappings ?? []) {
+    if (m.status !== 'active' || !Array.isArray(m.overrides)) continue;
+    const name = m.mapping.match_value || m.mapping.cloud_id;
+    for (const id of m.overrides) {
+      if (typeof id === 'string') result.set(id, [...(result.get(id) ?? []), name]);
+    }
+  }
   return result;
 }
 
 /**
- * The name of an engine rule id `cloud:<id>` in the history: 「缩写（团队话术：说明）」. Null for any
- * other id, and for a phrase no longer in the table (the caller shows the id).
+ * The name of an engine rule id `cloud:<id>` in the history: 「缩写（团队映射：说明）」 or
+ * 「缩写（团队话术：说明）」. Null for any other id, and for a phrase no longer found.
  */
 export function cloudRuleName(id: string, state: CloudState | null): string | null {
   if (!id.startsWith(CLOUD_PREFIX)) return null;
   const raw = id.slice(CLOUD_PREFIX.length);
+  const mapping = (state?.mappings ?? []).find((m) => m.mapping.cloud_id === raw);
+  if (mapping) {
+    const abbr = mapping.mapping.match_value || raw;
+    const desc = mapping.mapping.description;
+    return `${abbr}（团队映射${desc ? `：${desc}` : ''}）`;
+  }
   const row = cloudRows(state).find((r) => r.entry.id === raw);
   if (!row) return null;
   const description = row.rule?.description;
@@ -166,84 +194,182 @@ export function actionBody(action: unknown): string {
   return summarizeAction(action) || '—';
 }
 
-// ---- 「复制到我的指令」 ----
-// A team phrase comes from a server; a copy becomes a rule of 我的指令 that runs as the user's own,
-// enabled, outside any check the table's merge made. So nothing of the phrase is copied as it is:
-// the copy is a new rule with its defaults, and only the fields below, rebuilt one by one from what
-// passed, are taken over. Only fixed text and a picture qualify. The status alone does not tell, since
-// disabled_remote and disabled_local are decided before the action is ever checked (§4).
+// ---- 「映射到我的指令」 ----
+// Mapping creates a 1:1 link by `cloud_id` without copying the action/body. All cloud-allowed
+// action types (including disabled_remote / disabled_local phrases) may be mapped as long as they
+// satisfy the same security & format admission checks as merge_cloud.
 
 /** Placeholders the engine fills from this computer: the clipboard, the selection, a parameter. */
 export const LOCAL_INPUT_PLACEHOLDERS: readonly string[] = ['{cliptext}', '{selection}', '{param:'];
 
-/** Trigger keys a copy keeps; any other is dropped. */
-export const COPY_TERMINATOR_KEYS: readonly string[] = ['space', 'semicolon'];
+const ALLOWED_CLOUD_ACTIONS = new Set([
+  'text',
+  'send_keys',
+  'html',
+  'hotkey',
+  'image',
+  'open',
+  'steps',
+  'replay',
+]);
 
-/** What a copy takes from a team phrase; every other field is a new rule's default. */
-export interface PhraseCopy {
-  match: { kind: 'literal'; value: string };
-  ignore_case: boolean;
-  trigger_mode: 'terminator' | 'immediate';
-  terminator: { keys: string[]; consume: boolean } | null;
-  group: string;
-  description: string;
-  action:
-    | { type: 'text'; method: 'paste' | 'keys'; source: { type: 'inline'; value: string } }
-    | { type: 'image'; asset: string; name: string };
+export type MapCheck = { mappable: true; reason: null } | { mappable: false; reason: string };
+
+const refuseMap = (reason: string): MapCheck => ({ mappable: false, reason });
+
+function checkCloudAction(action: ReadableRule['action']): string | null {
+  const a: Record<string, unknown> = isRecord(action) ? action : {};
+  const type = typeof a.type === 'string' ? a.type : '';
+  if (!ALLOWED_CLOUD_ACTIONS.has(type)) {
+    return `「${actionLabel(action)}」不通过团队话术同步运行，不能映射。`;
+  }
+  const texts: string[] = [];
+  if (type === 'text' || type === 'send_keys') {
+    const source = isRecord(a.source) ? a.source : {};
+    if (source.type !== 'inline' || typeof source.value !== 'string') {
+      return '团队话术只能使用自带的内容，不能读取本机文件或变量。';
+    }
+    if (
+      type === 'send_keys' &&
+      Array.isArray(a.syntax_variables) &&
+      a.syntax_variables.length > 0
+    ) {
+      return '团队话术只能使用自带的内容，不能读取本机文件或变量。';
+    }
+    texts.push(source.value);
+  } else if (type === 'html') {
+    texts.push(str(a.html), str(a.plain_text));
+  } else if (type === 'image') {
+    if (!isImageAsset(a.asset)) return '图片资源名无效。';
+  } else if (type === 'steps' || type === 'replay') {
+    const plan = isRecord(a.plan) ? a.plan : {};
+    const steps = Array.isArray(plan.steps) ? plan.steps : [];
+    for (const step of steps) {
+      const op = isRecord(step) && isRecord(step.operation) ? step.operation : {};
+      const opType = typeof op.type === 'string' ? op.type : '';
+      if (opType === 'common' || opType === 'reusable') {
+        return '步骤中含不通过团队话术同步运行的操作，不能映射。';
+      }
+      if (opType === 'paste_files' || opType === 'paste_image') {
+        return '团队话术只能使用自带的内容，不能粘贴本机文件或剪贴板图片。';
+      }
+      if (opType === 'text') texts.push(str(op.text));
+      else if (opType === 'html') texts.push(str(op.html), str(op.plain_text));
+    }
+  }
+  if (texts.some((t) => Array.from(t).length > CLOUD_MAX_BODY_CHARS)) {
+    return `正文超过 ${CLOUD_MAX_BODY_CHARS} 个字符。`;
+  }
+  if (texts.some((t) => LOCAL_INPUT_PLACEHOLDERS.some((p) => t.includes(p)))) {
+    return '正文含 {cliptext}、{selection} 或 {param:…}，团队话术只输出固定文字。';
+  }
+  return null;
 }
 
-export type PhraseCopyCheck = { copy: PhraseCopy; reason: null } | { copy: null; reason: string };
-
-const refuse = (reason: string): PhraseCopyCheck => ({ copy: null, reason });
-
-/** The action of a copy, rebuilt from what passed; else why there is none. */
-function copiedAction(action: ReadableRule['action']): PhraseCopy['action'] | string {
-  if (action.type === 'image') {
-    if (!isImageAsset(action.asset)) return '这条的图片资源名称不正确，不能复制。';
-    return { type: 'image', asset: action.asset, name: str(action.name) };
+/** Whether a team phrase can be mapped into 我的指令, or why not. */
+export function canMapPhrase(row: CloudRow): MapCheck {
+  const { entry, rule } = row;
+  if (rule === null) return refuseMap('当前版本无法读取这条团队话术，不能映射。');
+  if (entry.status === 'invalid')
+    return refuseMap(entry.problem || '这条团队话术无法使用，不能映射。');
+  if (entry.map_problem) return refuseMap(entry.map_problem);
+  if (rule.match.kind !== 'literal') return refuseMap('团队话术只支持普通缩写，不支持正则。');
+  if (rule.match.value === '') return refuseMap('这条团队话术没有缩写，不能映射。');
+  if (Array.from(rule.match.value).length > CLOUD_MAX_TRIGGER_CHARS) {
+    return refuseMap(`缩写超过 ${CLOUD_MAX_TRIGGER_CHARS} 个字符。`);
   }
-  if (action.type !== 'text')
-    return `这条的操作是「${actionLabel(action)}」；团队话术只能复制输出固定文字（纯文本）或粘贴图片的。`;
-  const method = action.method === 'paste' ? 'paste' : action.method === 'keys' ? 'keys' : null;
-  const source = isRecord(action.source) ? action.source : {};
-  if (method === null || source.type !== 'inline' || typeof source.value !== 'string')
-    return '这条的正文不是直接写在话术里的文字；团队话术只能复制固定文字。';
-  const value = source.value;
-  if (LOCAL_INPUT_PLACEHOLDERS.some((placeholder) => value.includes(placeholder)))
-    return '正文会读取本机的剪贴板、选中文字或参数（{cliptext}、{selection}、{param:…}）；团队话术只能复制固定文字。';
-  return { type: 'text', method, source: { type: 'inline', value } };
+  if (
+    rule.terminator !== null &&
+    (rule.terminator.keys.length === 0 || rule.terminator.keys.some((k) => k === ''))
+  ) {
+    return refuseMap('结束键设置无效。');
+  }
+  const actionProblem = checkCloudAction(rule.action);
+  if (actionProblem !== null) return refuseMap(actionProblem);
+  return { mappable: true, reason: null };
+}
+
+export interface MappingPlan {
+  toMap: CloudRow[];
+  alreadyMapped: CloudRow[];
+  ineligible: Array<{ row: CloudRow; reason: string }>;
 }
 
 /**
- * The copy 「复制到我的指令」 makes of a team phrase, or why it makes none: the phrase is unreadable
- * or `invalid`, matches by regex, does something other than output fixed text inline or paste a
- * picture, or reads this computer's clipboard, selection or a parameter. A terminator keeps 空格 and 分号 only; with
- * neither left, or triggered at once, the copy uses the default keys.
+ * Classifies selected team phrases into new mappings, already-mapped (idempotent skip), and
+ * ineligible rows (with Chinese reasons), deduplicated by `entry.id`.
  */
-export function phraseCopy(row: CloudRow): PhraseCopyCheck {
-  const { entry, rule } = row;
-  if (rule === null) return refuse('当前版本无法读取这条团队话术，不能复制。');
-  if (entry.status === 'invalid') return refuse('这条团队话术无法使用，不能复制。');
-  if (rule.match.kind !== 'literal') return refuse('这条按正则表达式匹配；只能复制普通缩写。');
-  if (rule.match.value === '') return refuse('这条团队话术没有缩写，不能复制。');
-  const action = copiedAction(rule.action);
-  if (typeof action === 'string') return refuse(action);
-  const keys = [...new Set(rule.terminator?.keys ?? [])].filter((k) =>
-    COPY_TERMINATOR_KEYS.includes(k),
-  );
-  return {
-    copy: {
-      match: { kind: 'literal', value: rule.match.value },
-      ignore_case: rule.ignore_case,
-      trigger_mode: rule.trigger_mode,
-      terminator:
-        rule.trigger_mode === 'terminator' && rule.terminator && keys.length > 0
-          ? { keys, consume: rule.terminator.consume }
-          : null,
-      group: rule.group,
-      description: rule.description,
-      action,
-    },
-    reason: null,
-  };
+export function planCloudMapping(
+  rows: readonly CloudRow[],
+  mappedIds?: ReadonlySet<string>,
+): MappingPlan {
+  const seen = new Set<string>();
+  const toMap: CloudRow[] = [];
+  const alreadyMapped: CloudRow[] = [];
+  const ineligible: Array<{ row: CloudRow; reason: string }> = [];
+  for (const row of rows) {
+    const id = row.entry.id;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const isMapped =
+      row.entry.mapped === true || row.entry.status === 'mapped' || mappedIds?.has(id);
+    if (isMapped) {
+      alreadyMapped.push(row);
+      continue;
+    }
+    const check = canMapPhrase(row);
+    if (check.mappable) {
+      toMap.push(row);
+    } else {
+      ineligible.push({ row, reason: check.reason });
+    }
+  }
+  return { toMap, alreadyMapped, ineligible };
+}
+
+export interface CloudMappingRow {
+  entry: CloudMappingEntry;
+  sourceRule: ReadableRule | null;
+}
+
+/** Mapped phrases from `CloudState.mappings`, each paired with its parsed `source_rule` (if any). */
+export function cloudMappings(state: CloudState | null): CloudMappingRow[] {
+  const entries = state?.mappings ?? [];
+  const parsed = completeRules(entries.map((e) => e.source_rule ?? null));
+  return entries.map((entry, i) => {
+    const rule = entry.source_rule ? parsed[i] : null;
+    return { entry, sourceRule: isReadableRule(rule) ? rule : null };
+  });
+}
+
+/** Search text for a mapped entry in 我的指令. */
+export function mappingSearchText(row: CloudMappingRow): string {
+  const { mapping } = row.entry;
+  const summary = row.sourceRule ? summarizeAction(row.sourceRule.action) : '';
+  return `${mapping.match_value} ${mapping.description} ${groupKey(mapping.group)} ${summary}`;
+}
+
+/** Client-side pre-flight validation of a `CloudMapping` edit form. */
+export function validateMappingDraft(
+  mapping: CloudMapping,
+): Array<{ path: string; message: string }> {
+  const errors: Array<{ path: string; message: string }> = [];
+  if (mapping.match_value === '') {
+    errors.push({ path: 'mapping.match_value', message: '缩写词不能为空' });
+  } else if (Array.from(mapping.match_value).length > CLOUD_MAX_TRIGGER_CHARS) {
+    errors.push({
+      path: 'mapping.match_value',
+      message: `缩写词超过 ${CLOUD_MAX_TRIGGER_CHARS} 个字符`,
+    });
+  }
+  if (
+    mapping.terminator !== null &&
+    (mapping.terminator.keys.length === 0 || mapping.terminator.keys.some((k) => k === ''))
+  ) {
+    errors.push({
+      path: 'mapping.terminator',
+      message: '自定义触发键不能为空，请至少选择 1 个触发键或改用默认触发键',
+    });
+  }
+  return errors;
 }

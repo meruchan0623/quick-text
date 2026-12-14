@@ -8,7 +8,7 @@
 
 use super::atomic::atomic_json;
 use crate::error::{file_label, CommandError, IoOp};
-use quicker_domain::strip_utf8_bom;
+use quicker_domain::{strip_utf8_bom, CloudMapping};
 use quicker_platform::{
     clipboard_options::set_lease_options,
     traits::{LeaseOptions, RestorePolicy, DEFAULT_RESTORE_DELAY},
@@ -301,6 +301,10 @@ pub struct CloudPrefs {
     /// Team phrase ids switched off on this computer, without the `cloud:`
     /// prefix, sorted and unique.
     pub disabled_ids: Vec<String>,
+    /// Team phrases mapped into「我的指令」, stored locally without copying
+    /// the cloud action body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<CloudMapping>,
     /// Fields this version does not know, kept and written back unchanged.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -315,6 +319,7 @@ impl Default for CloudPrefs {
             key: String::new(),
             auto_sync_minutes: DEFAULT_AUTO_SYNC_MINUTES,
             disabled_ids: vec![],
+            mappings: vec![],
             extra: Map::new(),
         }
     }
@@ -329,6 +334,7 @@ impl std::fmt::Debug for CloudPrefs {
             .field("has_key", &!self.key.is_empty())
             .field("auto_sync_minutes", &self.auto_sync_minutes)
             .field("disabled_ids", &self.disabled_ids)
+            .field("mappings_count", &self.mappings.len())
             .field("extra", &self.extra.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -422,12 +428,48 @@ impl CloudPrefs {
                 vec![]
             }
         };
+        let mappings = match fields.remove("mappings") {
+            None => vec![],
+            Some(Value::Array(entries)) => {
+                let total = entries.len();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut parsed = Vec::with_capacity(total);
+                for entry in entries {
+                    if !entry.is_object() {
+                        continue;
+                    }
+                    if let Ok(mapping) = serde_json::from_value::<CloudMapping>(entry) {
+                        if !mapping.cloud_id.trim().is_empty()
+                            && seen.insert(mapping.cloud_id.clone())
+                        {
+                            parsed.push(mapping);
+                        }
+                    }
+                }
+                if parsed.len() < total {
+                    tracing::warn!(
+                        event = "store.prefs_invalid",
+                        file = FILE,
+                        field = "app.cloud.mappings",
+                        problem = "entries_dropped",
+                        dropped = total - parsed.len(),
+                        "invalid or duplicate mapping entries dropped"
+                    );
+                }
+                parsed
+            }
+            Some(other) => {
+                invalid("app.cloud.mappings", &other, "wrong_type");
+                vec![]
+            }
+        };
         Self {
             enabled,
             base_url,
             key,
             auto_sync_minutes,
             disabled_ids,
+            mappings,
             extra: fields,
         }
     }
@@ -1322,6 +1364,57 @@ mod tests {
         let files = quarantined(&dir);
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(fs::read(&files[0]).unwrap(), damaged);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cloud_mappings_roundtrip_and_drop_bad_or_duplicate_entries() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let raw = serde_json::json!({
+            "app": {
+                "cloud": {
+                    "enabled": true,
+                    "base_url": "https://example.com",
+                    "mappings": [
+                        {
+                            "cloud_id": "c1",
+                            "enabled": true,
+                            "group": "客服",
+                            "description": "问候",
+                            "ignore_case": false,
+                            "match_value": "hi",
+                            "trigger_mode": "terminator",
+                            "terminator": null
+                        },
+                        {
+                            "cloud_id": "c1",
+                            "match_value": "dup"
+                        },
+                        {
+                            "cloud_id": "",
+                            "match_value": "empty"
+                        },
+                        "not-an-object"
+                    ]
+                }
+            }
+        });
+        fs::write(dir.join(FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
+        let loaded = load_prefs(&dir).unwrap();
+        let cloud = loaded.app.cloud.unwrap();
+        assert_eq!(cloud.mappings.len(), 1);
+        assert_eq!(cloud.mappings[0].cloud_id, "c1");
+        assert_eq!(cloud.mappings[0].match_value, "hi");
+
+        // Saving empty mappings omits the field cleanly.
+        update_prefs(&dir, |p| {
+            p.app.cloud.as_mut().unwrap().mappings.clear();
+            true
+        })
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(dir.join(FILE)).unwrap()).unwrap();
+        assert!(saved["app"]["cloud"].get("mappings").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 }

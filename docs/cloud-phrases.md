@@ -46,9 +46,9 @@ Quicktext 可以订阅一台话术服务器上维护的「团队话术」表，�
 
 - `prefs.json` 的 `app.cloud`（不进导出、不进版本历史）：
   ```json
-  { "enabled": false, "base_url": "", "key": "", "auto_sync_minutes": 30, "disabled_ids": [] }
+  { "enabled": false, "base_url": "", "key": "", "auto_sync_minutes": 30, "disabled_ids": [], "mappings": [] }
   ```
-  `auto_sync_minutes` 取 0（仅手动）、15、30、60、120、240；`disabled_ids` 是本机停用的团队话术 id（原始 id，不带前缀）。
+  `auto_sync_minutes` 取 0（仅手动）、15、30、60、120、240；`disabled_ids` 是本机停用的团队话术 id（原始 id，不带前缀）；`mappings` 是映射到「我的指令」的团队话术记录（每条含 `cloud_id` 及本机可编辑的 `enabled`、`group`、`description`、`ignore_case`、`match_value`、`trigger_mode`、`terminator`，不复制操作正文）。云端删条目、切换服务器或关闭订阅时，`mappings` **不**自动清理（只清理失效的 `disabled_ids`）。
 - 数据目录 `cloud-phrases.json`：最近一次成功下载的表，`{ "source": "...", "etag": "...", "synced_at": "RFC3339", "table": { …下载内容… } }`，原子写入。启动时先读它，断网也能用。
   - `source` 是这份表的下载地址，按下载时同一规则规范化（`base_url` 去首尾空白、末尾 `/` 和已带上的下载路径后拼接路径，协议和主机名小写），例如 `https://phrases.example.com/integrations/quick-text/v1/phrase-table`。
   - 只有 `source` 与当前 `base_url` 规范化后的下载地址一致时才装载（启动时、修改设置时都核对）。不一致（含没有 `source` 的旧文件、地址为空或非法）的缓存一律不用并尽量删除；删除失败时 `status.last_error` 为 `io`，message 为「旧服务器地址的团队话术缓存（cloud-phrases.json）无法删除，其中的话术不会被使用；请检查数据目录的权限」。因为来源不符的缓存永远不会装载，删除失败也不会让旧服务器的话术在重启后重新生效。
@@ -76,6 +76,7 @@ Quicktext 可以订阅一台话术服务器上维护的「团队话术」表，�
 
 | 状态 | 条件 | 进引擎 |
 | --- | --- | --- |
+| `mapped` | `id` 在 `app.cloud.mappings` 中已建立映射（且原规则自身通过准入） | 否（由映射项接管编译与启停，原缩写不再触发，也不计入原缩写 `overrides`） |
 | `active` | 其余条件都不满足 | 是；有**已启用**的个人规则与它触发相同时，该个人规则不进引擎，`overrides` 记它们的 id（见下） |
 | `disabled_remote` | 云端 `enabled` 为 false | 否 |
 | `disabled_local` | id 在 `disabled_ids` 里 | 否 |
@@ -89,7 +90,13 @@ Quicktext 可以订阅一台话术服务器上维护的「团队话术」表，�
 
 编译前就判为 `invalid` 的话术不会被编译；进入编译的最多 2000 条、都是不超过 64 个字符的普通缩写，编译开销有上限。安全模式下团队话术不进引擎，也不编译：状态只来自编译前的检查（只有编译才会发现的问题此时仍显示为 `active`），离开安全模式后才合并并编译。
 
-判定顺序：`disabled_remote` → `disabled_local` → `invalid`，都不是即 `active`。
+判定顺序（未映射条目）：`disabled_remote` → `disabled_local` → `invalid`，都不是即 `active`。
+
+已映射条目（`app.cloud.mappings`）：
+- 原团队话术条目标记为 `mapped`（若原规则自身准入失败则仍为 `invalid` 并带 `mapped: true`），不再以原缩写进引擎、不再受 `disabled_ids` 控制，也不再以原缩写覆盖个人规则。
+- 映射项在「我的指令」中的状态：`source_unavailable`（订阅已关闭、尚未同步或云端表已找不到对应 `cloud_id`，**不进引擎**）、`disabled`（`mapping.enabled == false`，**不进引擎**）、`invalid`（映射触发词或云端来源动作/正文/图片未通过安全准入或宽松编译，**不进引擎**）、`active`（以映射项的本地缩写/触发键/大小写与云端最新 `action` / `parameter` / `notification` / `ime_erasure` 组装唯一规则 `cloud:<cloud_id>` 进引擎）。
+- 处于 `active` 的映射项按其映射后的缩写参与个人规则同缩写覆盖判定（`CloudMappingEntry.overrides`）。
+- 若 `app.cloud.mappings` 与普通个人规则产生同缩写冲突，仍遵循团队话术优先；历史旧副本不自动改写。
 
 **同一缩写时团队话术优先。** 团队话术判为 `active` 之后，与它触发相同的**已启用**个人规则被它取代：`match.kind` 相同，且 `match.value` 相同（任一方 `ignore_case` 为 true 时按小写比较）。被取代的个人规则不进生效配置（规则列表里去掉，其余个人规则保持原顺序，编译后的 `order` 随之重排），触发该缩写时执行 `cloud:<id>`；`overrides` 按个人规则的顺序记下它取代的全部个人规则 id（同一缩写可以有多条个人规则）。只有真正生效的团队话术才取代个人规则：被云端或本机停用、判为 `invalid`（含编译失败）的团队话术不取代任何规则，个人规则照常触发；本机停用某条团队话术，就是让自己的同名指令重新生效的办法。个人规则本身没有启用时不算被取代。个人规则保存在 `active.json` 里的内容不变，被取代只发生在引擎装载的生效配置里。按缩写判断，不比较两边「忽略大小写」造成的覆盖范围差异：个人规则忽略大小写、团队话术区分大小写时，个人规则整条被取代。其余长短不同的重叠缩写沿用现有优先级（字面先于正则、长的先于短的）。个人配置保存、启动加载、同步完成、本机停用变化后都重新合并并装载引擎。`disabled_ids` 中对不上任何团队话术的 id 在下次成功同步后清理。
 
@@ -103,8 +110,12 @@ Quicktext 可以订阅一台话术服务器上维护的「团队话术」表，�
 | `set_cloud_settings` | `{ settings: { enabled, base_url, key?, auto_sync_minutes } }`，`key` 省略或为 null 表示不改，空串表示清除；`base_url`、`key` 先去首尾空白 | `CloudState`。不等待同步：开启时在后台同步一次。设置非法时报 `validation`，诊断码为 `invalid_url`（`settings.base_url`）、`invalid_key`（`settings.key`）、`invalid_interval`（`settings.auto_sync_minutes`），message 为中文。开启但地址或密钥为空不算非法，同步时报 `not_configured` |
 | `sync_cloud_now` | 无 | `CloudState`（等同步结束；同步失败不报错，看 `status.last_error`） |
 | `set_cloud_rules_disabled` | `{ ids: string[], disabled: boolean }` | `CloudState` |
+| `map_cloud_rules` | `{ ids: string[] }` | `CloudState`（批量幂等映射可读且通过准入的团队话术，含云端/本机停用项） |
+| `unmap_cloud_rules` | `{ ids: string[] }` | `CloudState`（批量取消映射，不影响云端团队话术） |
+| `update_cloud_mapping` | `{ mapping: CloudMapping }` | `CloudState`（更新单条映射的缩写、触发设置、分组、说明与启停；非法时报 `validation`） |
+| `batch_update_cloud_mappings` | `{ ids: string[], patch: { enabled?, group? } }` | `CloudState`（批量启停或移至分组） |
 
-事件 `cloud-state`：载荷为 `CloudState`，在同步开始/结束、设置变化、本机停用变化、个人配置保存后发送。
+事件 `cloud-state`：载荷为 `CloudState`，在同步开始/结束、设置变化、本机停用变化、映射变化、个人配置保存后发送。
 
 ```ts
 interface CloudState {
@@ -121,10 +132,19 @@ interface CloudState {
   rules: Array<{
     id: string;                        // 原始 id（不带 cloud: 前缀）
     rule: Rule;                        // 云端原样规则
-    status: 'active' | 'disabled_remote' | 'disabled_local' | 'invalid';
+    status: 'active' | 'mapped' | 'disabled_remote' | 'disabled_local' | 'invalid';
     disabled_local: boolean;           // id 是否在 disabled_ids 里（与 status 无关）
+    mapped?: boolean;                  // 是否已映射到我的指令
+    map_problem?: string;              // 未映射但不可映射时的中文原因
     overrides?: string[];              // 仅 active 且取代了个人规则时：被取代的个人规则 id
     problem?: string;                  // 中文、面向用户
+  }>;
+  mappings: Array<{
+    mapping: CloudMapping;
+    status: 'active' | 'disabled' | 'source_unavailable' | 'invalid';
+    source_rule?: Rule;                // 云端最新原规则（来源失效时省略）
+    overrides?: string[];              // 仅 active 且取代了个人规则时：被取代的个人规则 id
+    problem?: string;                  // 来源失效或不可用时的中文说明
   }>;
 }
 ```
@@ -137,8 +157,8 @@ interface CloudState {
 ## 6. 界面
 
 - 「文本指令管理」顶部切换「我的指令 (N) | 团队话术 (M)」。
-- 团队话术视图：同样的搜索、分组页签和表格列；「停用」列换成「本机停用」；多一列「状态」（生效、云端已停用、本机停用、无法使用）；取代了个人指令的团队话术在状态下注明「覆盖我的指令「…」」；行操作「查看」（只读详情）、「复制到我的指令」（新 id，其余字段照抄，经现有保存流程写入个人表；团队话术仍生效时副本被它取代，提示里写明在本机停用那条后副本才会生效）；批量「本机启用 / 本机停用」；没有新增、编辑、删除、导入。顶部显示来源、版本、上次同步时间和「立即同步」，失败时显示错误。
-- 「我的指令」里被团队话术取代的规则显示「被团队话术覆盖」标记（鼠标悬停说明是哪条话术，以及如何恢复）。
+- 团队话术视图：同样的搜索、分组页签和表格列；「停用」列换成「本机停用」（已映射条目禁用该开关并提示由「我的指令」控制）；多一列「状态」（生效、已映射、云端已停用、本机停用、无法使用）；取代了个人指令的团队话术在状态下注明「覆盖我的指令「…」」；行操作「查看」（只读详情）、「映射到我的指令」（已映射时置灰显示「已映射」）；批量「本机启用 / 本机停用 / 映射到我的指令」；没有新增、编辑、删除、导入。顶部显示来源、版本、上次同步时间和「立即同步」，失败时显示错误。
+- 「我的指令」合并展示个人规则与映射项（显示「团队映射」徽标，来源失效时显示「来源失效」）；映射项支持修改缩写（仅普通缩写）、触发方式、触发键、忽略大小写、分组、说明、启停及取消映射，操作内容随团队话术只读同步；被未映射或已映射团队话术取代的普通个人规则显示「被团队话术覆盖」标记（鼠标悬停说明是哪条话术，以及如何恢复）。
 - 「参数设置」新增「团队话术同步」：开关、服务器地址、同步密钥（只写，已设置时显示「已设置」并可替换或清除）、自动同步间隔、「保存并同步」。
 - 运行记录中 `cloud:` 开头的规则 id 用团队话术表查名称。
 - 总开关「启用文本指令」同时控制两张表。

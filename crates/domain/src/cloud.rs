@@ -174,6 +174,9 @@ pub enum CloudRuleStatus {
     /// In the engine as `cloud:<id>`. An enabled personal rule with the same trigger does not
     /// run then: the team phrase wins (`CloudRuleState::overrides`).
     Active,
+    /// Mapped to「我的指令」: the mapping controls its trigger and enabled state; the original
+    /// team trigger is not compiled.
+    Mapped,
     /// `enabled` is false in the downloaded table.
     DisabledRemote,
     /// Switched off on this computer (`app.cloud.disabled_ids`).
@@ -194,6 +197,13 @@ pub struct CloudRuleState {
     /// Whether the id is in `disabled_ids`, whatever the status (a phrase the server
     /// switched off can be switched off locally too).
     pub disabled_local: bool,
+    /// Whether this phrase is mapped into「我的指令」.
+    #[serde(default)]
+    pub mapped: bool,
+    /// For an unmapped `disabled_remote` / `disabled_local` phrase that cannot be mapped: why,
+    /// in Chinese.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_problem: Option<String>,
     /// For [`CloudRuleStatus::Active`]: the ids of the enabled personal rules with the same
     /// trigger, which the phrase replaces: they are not in the engine while it is active.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -208,6 +218,67 @@ pub struct CloudRuleState {
     pub problem_codes: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Local mapping record stored in `prefs.json` `app.cloud.mappings` (§2).
+/// Never duplicates the cloud action/body; only local trigger/metadata overrides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudMapping {
+    pub cloud_id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub ignore_case: bool,
+    pub match_value: String,
+    #[serde(default)]
+    pub trigger_mode: TriggerMode,
+    #[serde(default)]
+    pub terminator: Option<Terminator>,
+}
+
+/// Where a mapped team phrase stands after [`merge_cloud`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudMappingStatus {
+    /// Compiled into the engine as `cloud:<cloud_id>` with the mapping's trigger and the
+    /// cloud phrase's latest action.
+    Active,
+    /// Switched off in `mapping.enabled`.
+    Disabled,
+    /// Subscription is off, no table is cached yet, or `cloud_id` is missing from the table.
+    SourceUnavailable,
+    /// Fails admission or compilation (either the mapping's trigger or the cloud source).
+    Invalid,
+}
+
+/// One mapped team phrase as the frontend lists it (`CloudState.mappings`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CloudMappingState {
+    pub mapping: CloudMapping,
+    pub status: CloudMappingStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_rule: Option<Rule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(skip)]
+    pub problem_codes: Vec<String>,
+}
+
+/// Statuses returned by [`cloud_rule_states`] (without compiling, e.g. in safe mode).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudStates {
+    pub rules: Vec<CloudRuleState>,
+    pub mappings: Vec<CloudMappingState>,
+}
+
 /// The engine's configuration with the team phrases merged in, and each phrase's status.
 #[derive(Debug, Clone)]
 pub struct CloudMerge {
@@ -219,6 +290,8 @@ pub struct CloudMerge {
     pub compiled: CompiledConfig,
     /// Every readable team phrase, in download order.
     pub rules: Vec<CloudRuleState>,
+    /// Every mapped team phrase, in mapping order.
+    pub mappings: Vec<CloudMappingState>,
 }
 
 /// Diagnostic code of a `text` or `send_keys` phrase that is not self-contained: its text comes
@@ -332,19 +405,145 @@ pub fn cloud_image_assets(table: &CloudTable) -> BTreeSet<String> {
 /// form and order, and the active phrases follow them, so between overlapping triggers the
 /// existing priority holds (literal before regex, so a team phrase beats a personal regex
 /// on the same input; longer before shorter).
+/// Validates the local fields of a [`CloudMapping`] before saving.
+pub fn validate_cloud_mapping(mapping: &CloudMapping) -> Result<(), Vec<Diagnostic>> {
+    let mut errors = vec![];
+    if mapping.cloud_id.trim().is_empty() {
+        errors.push(
+            Diagnostic::error(CLOUD_RULE_ID, "映射来源编号不能为空", SourceSpan::default())
+                .at("mapping.cloud_id"),
+        );
+    }
+    if mapping.match_value.is_empty() {
+        errors.push(
+            Diagnostic::error("match_empty", "缩写词不能为空", SourceSpan::default())
+                .at("mapping.match_value"),
+        );
+    } else if mapping.match_value.chars().count() > CLOUD_MAX_TRIGGER_CHARS {
+        errors.push(
+            Diagnostic::error(
+                MATCH_TOO_LONG,
+                format!("缩写词超过 {CLOUD_MAX_TRIGGER_CHARS} 个字符"),
+                SourceSpan::default(),
+            )
+            .at("mapping.match_value"),
+        );
+    }
+    if mapping
+        .terminator
+        .as_ref()
+        .is_some_and(|t| t.keys.is_empty() || t.keys.iter().any(String::is_empty))
+    {
+        errors.push(
+            Diagnostic::error(
+                "terminator",
+                "自定义触发键不能为空，请至少选择 1 个触发键或改用默认触发键",
+                SourceSpan::default(),
+            )
+            .at("mapping.terminator"),
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Full pre-compile admission check for a team phrase or mapped rule (including empty trigger
+/// and invalid terminator override, which `disabled_remote` / `disabled_local` entries would
+/// otherwise skip before compile). `rule.id` must be unprefixed.
+pub fn precheck_cloud_rule(
+    rule: &Rule,
+    personal_ids: &BTreeSet<&str>,
+    assets: &dyn Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if let Some(code) = precheck(rule, personal_ids, assets) {
+        return Some(code);
+    }
+    if rule.match_spec.value.is_empty() {
+        return Some("match_empty");
+    }
+    if rule
+        .terminator
+        .as_ref()
+        .is_some_and(|t| t.keys.is_empty() || t.keys.iter().any(String::is_empty))
+    {
+        return Some("terminator");
+    }
+    None
+}
+
+fn build_mapped_rule(source: &Rule, mapping: &CloudMapping) -> Rule {
+    Rule {
+        id: source.id.clone(),
+        enabled: true,
+        group: mapping.group.clone(),
+        description: mapping.description.clone(),
+        ignore_case: mapping.ignore_case,
+        match_spec: MatchSpec {
+            kind: MatchKind::Literal,
+            value: mapping.match_value.clone(),
+        },
+        trigger_mode: mapping.trigger_mode,
+        terminator: mapping.terminator.clone(),
+        ime_erasure: source.ime_erasure,
+        action: source.action.clone(),
+        parameter: source.parameter.clone(),
+        notification: source.notification.clone(),
+        extra: source.extra.clone(),
+    }
+}
+
+fn source_unavailable_reason(subscribed: bool, has_table: bool) -> &'static str {
+    if !subscribed {
+        "团队话术同步已关闭，映射暂不可用"
+    } else if !has_table {
+        "尚未同步到团队话术，来源暂不可用"
+    } else {
+        "团队话术中已找不到对应来源，无法触发"
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CandidateTarget {
+    CloudRule(usize),
+    Mapping(usize),
+}
+
 pub fn merge_cloud(
     personal: &CompiledConfig,
     table: Option<&CloudTable>,
+    subscribed: bool,
     disabled_ids: &BTreeSet<String>,
+    mappings: &[CloudMapping],
     assets: &dyn Fn(&str) -> bool,
 ) -> CloudMerge {
-    let Some(table) = table.filter(|table| !table.rules.is_empty()) else {
+    let active_table = subscribed.then_some(table).flatten();
+    if active_table.is_none_or(|t| t.rules.is_empty()) {
+        let reason = source_unavailable_reason(subscribed, active_table.is_some());
+        let mut seen = BTreeSet::new();
+        let mapping_states = mappings
+            .iter()
+            .filter(|m| seen.insert(m.cloud_id.as_str()))
+            .map(|m| CloudMappingState {
+                mapping: m.clone(),
+                status: CloudMappingStatus::SourceUnavailable,
+                source_rule: None,
+                overrides: vec![],
+                problem: Some(reason.into()),
+                problem_codes: vec![],
+            })
+            .collect();
         return CloudMerge {
             compiled: personal.clone(),
             rules: vec![],
+            mappings: mapping_states,
         };
-    };
-    let (mut states, candidates) = classify(&personal.config, table, disabled_ids, assets);
+    }
+    let table = active_table.unwrap();
+    let (mut states, mut mapping_states, candidates) =
+        classify(&personal.config, table, disabled_ids, mappings, assets);
     let candidate_config = Config {
         version: personal.config.version,
         revision: personal.config.revision,
@@ -354,15 +553,18 @@ pub fn merge_cloud(
         ..Config::default()
     };
     let mut compiled = personal.clone();
-    // The compiled candidates, which are the active phrases (below).
+    // The compiled candidates, which are the active phrases and mappings (below).
     let mut active = vec![];
     match compile_config_lenient(&candidate_config) {
         Err(errors) => {
             // Only errors of the whole configuration (version, global terminators), which the
             // personal configuration shares: no phrase can run.
             let codes: Vec<&str> = errors.iter().map(|d| d.code.as_str()).collect();
-            for (index, _) in &candidates {
-                states[*index].mark_invalid(&codes);
+            for (target, _) in &candidates {
+                match *target {
+                    CandidateTarget::CloudRule(index) => states[index].mark_invalid(&codes),
+                    CandidateTarget::Mapping(index) => mapping_states[index].mark_invalid(&codes),
+                }
             }
         }
         Ok(lenient) => {
@@ -375,9 +577,14 @@ pub fn merge_cloud(
                 }
             }
             for (position, diagnostics) in &by_position {
-                if let Some((index, _)) = candidates.get(*position) {
+                if let Some((target, _)) = candidates.get(*position) {
                     let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
-                    states[*index].mark_invalid(&codes);
+                    match *target {
+                        CandidateTarget::CloudRule(index) => states[index].mark_invalid(&codes),
+                        CandidateTarget::Mapping(index) => {
+                            mapping_states[index].mark_invalid(&codes)
+                        }
+                    }
                 }
             }
             // Every compiled candidate is active: it passed every earlier check and has no
@@ -385,8 +592,8 @@ pub fn merge_cloud(
             active = lenient.compiled.rules;
         }
     }
-    // Only now is it known which phrases are active, so which personal rules they replace.
-    let replaced = mark_overrides(&personal.config.rules, &mut states);
+    // Only now is it known which phrases/mappings are active, so which personal rules they replace.
+    let replaced = mark_overrides(&personal.config.rules, &mut states, &mut mapping_states);
     remove_replaced(&mut compiled, &replaced);
     for rule in active {
         // Its order is its index in the effective `rules`.
@@ -397,6 +604,7 @@ pub fn merge_cloud(
     CloudMerge {
         compiled,
         rules: states,
+        mappings: mapping_states,
     }
 }
 
@@ -408,47 +616,102 @@ pub fn merge_cloud(
 pub fn cloud_rule_states(
     personal: &Config,
     table: Option<&CloudTable>,
+    subscribed: bool,
     disabled_ids: &BTreeSet<String>,
+    mappings: &[CloudMapping],
     assets: &dyn Fn(&str) -> bool,
-) -> Vec<CloudRuleState> {
-    table.map_or_else(Vec::new, |table| {
-        let (mut states, _) = classify(personal, table, disabled_ids, assets);
-        mark_overrides(&personal.rules, &mut states);
-        states
-    })
+) -> CloudStates {
+    let active_table = subscribed.then_some(table).flatten();
+    let Some(table) = active_table.filter(|t| !t.rules.is_empty()) else {
+        let reason = source_unavailable_reason(subscribed, active_table.is_some());
+        let mut seen = BTreeSet::new();
+        let mapping_states = mappings
+            .iter()
+            .filter(|m| seen.insert(m.cloud_id.as_str()))
+            .map(|m| CloudMappingState {
+                mapping: m.clone(),
+                status: CloudMappingStatus::SourceUnavailable,
+                source_rule: None,
+                overrides: vec![],
+                problem: Some(reason.into()),
+                problem_codes: vec![],
+            })
+            .collect();
+        return CloudStates {
+            rules: vec![],
+            mappings: mapping_states,
+        };
+    };
+    let (mut states, mut mapping_states, _) =
+        classify(personal, table, disabled_ids, mappings, assets);
+    mark_overrides(&personal.rules, &mut states, &mut mapping_states);
+    CloudStates {
+        rules: states,
+        mappings: mapping_states,
+    }
 }
 
-/// Every check of [`merge_cloud`] before compiling: the states, and the candidates still to
-/// compile as (index into the states, the rule as the engine would run it).
+/// Every check of [`merge_cloud`] before compiling: the states, the mapping states, and the
+/// candidates still to compile as (target, the rule as the engine would run it).
 fn classify(
     personal: &Config,
     table: &CloudTable,
     disabled_ids: &BTreeSet<String>,
+    mappings: &[CloudMapping],
     assets: &dyn Fn(&str) -> bool,
-) -> (Vec<CloudRuleState>, Vec<(usize, Rule)>) {
+) -> (
+    Vec<CloudRuleState>,
+    Vec<CloudMappingState>,
+    Vec<(CandidateTarget, Rule)>,
+) {
     let personal_ids: BTreeSet<&str> = personal.rules.iter().map(|rule| rule.id.as_str()).collect();
+    let mut mapped_id_set = BTreeSet::new();
+    for m in mappings {
+        mapped_id_set.insert(m.cloud_id.as_str());
+    }
+    let mut first_source_by_id: HashMap<&str, usize> = HashMap::new();
+    for (i, rule) in table.rules.iter().enumerate() {
+        first_source_by_id.entry(rule.id.as_str()).or_insert(i);
+    }
+
     let mut states = Vec::with_capacity(table.rules.len());
-    let mut candidates: Vec<(usize, Rule)> = vec![];
-    for rule in &table.rules {
+    let mut candidates: Vec<(CandidateTarget, Rule)> = vec![];
+    for (i, rule) in table.rules.iter().enumerate() {
         let disabled_local = disabled_ids.contains(&rule.id);
+        let is_mapped_primary = mapped_id_set.contains(rule.id.as_str())
+            && first_source_by_id.get(rule.id.as_str()) == Some(&i);
         let mut state = CloudRuleState {
             id: rule.id.clone(),
             rule: rule.clone(),
             status: CloudRuleStatus::Active,
             disabled_local,
+            mapped: is_mapped_primary,
+            map_problem: None,
             overrides: vec![],
             problem: None,
             problem_codes: vec![],
         };
-        if !rule.enabled {
+        if is_mapped_primary {
+            if let Some(code) = precheck(rule, &personal_ids, assets) {
+                state.mark_invalid(&[code]);
+            } else {
+                state.status = CloudRuleStatus::Mapped;
+            }
+        } else if !rule.enabled {
             state.status = CloudRuleStatus::DisabledRemote;
+            if let Some(code) = precheck_cloud_rule(rule, &personal_ids, assets) {
+                state.map_problem = Some(cloud_problem_text(code));
+            }
         } else if disabled_local {
             state.status = CloudRuleStatus::DisabledLocal;
+            if let Some(code) = precheck_cloud_rule(rule, &personal_ids, assets) {
+                state.map_problem = Some(cloud_problem_text(code));
+            }
         } else if let Some(code) = precheck(rule, &personal_ids, assets) {
             state.mark_invalid(&[code]);
         } else {
             candidates.push((
-                states.len(),
+                CandidateTarget::CloudRule(states.len()),
                 Rule {
                     id: cloud_rule_id(&rule.id),
                     ..rule.clone()
@@ -457,25 +720,79 @@ fn classify(
         }
         states.push(state);
     }
-    (states, candidates)
+
+    let mut mapping_states = Vec::with_capacity(mappings.len());
+    let mut seen_mapping_ids = BTreeSet::new();
+    for m in mappings {
+        if !seen_mapping_ids.insert(m.cloud_id.as_str()) {
+            continue;
+        }
+        let Some(&src_idx) = first_source_by_id.get(m.cloud_id.as_str()) else {
+            mapping_states.push(CloudMappingState {
+                mapping: m.clone(),
+                status: CloudMappingStatus::SourceUnavailable,
+                source_rule: None,
+                overrides: vec![],
+                problem: Some(source_unavailable_reason(true, true).into()),
+                problem_codes: vec![],
+            });
+            continue;
+        };
+        let source = &table.rules[src_idx];
+        let mut ms = CloudMappingState {
+            mapping: m.clone(),
+            status: CloudMappingStatus::Active,
+            source_rule: Some(source.clone()),
+            overrides: vec![],
+            problem: None,
+            problem_codes: vec![],
+        };
+        if !m.enabled {
+            ms.status = CloudMappingStatus::Disabled;
+        } else {
+            let mut effective = build_mapped_rule(source, m);
+            if let Some(code) = precheck_cloud_rule(&effective, &personal_ids, assets) {
+                ms.mark_invalid(&[code]);
+            } else {
+                effective.id = cloud_rule_id(&m.cloud_id);
+                candidates.push((CandidateTarget::Mapping(mapping_states.len()), effective));
+            }
+        }
+        mapping_states.push(ms);
+    }
+
+    (states, mapping_states, candidates)
 }
 
 impl CloudRuleState {
     fn mark_invalid(&mut self, codes: &[&str]) {
         self.status = CloudRuleStatus::Invalid;
-        let mut seen = BTreeSet::new();
-        let codes: Vec<&str> = codes.iter().copied().filter(|c| seen.insert(*c)).collect();
-        let mut texts = BTreeSet::new();
-        self.problem = Some(
-            codes
-                .iter()
-                .map(|code| cloud_problem_text(code))
-                .filter(|text| texts.insert(text.clone()))
-                .collect::<Vec<_>>()
-                .join("；"),
-        );
-        self.problem_codes = codes.into_iter().map(str::to_string).collect();
+        let (problem, problem_codes) = format_invalid(codes);
+        self.problem = Some(problem);
+        self.problem_codes = problem_codes;
     }
+}
+
+impl CloudMappingState {
+    fn mark_invalid(&mut self, codes: &[&str]) {
+        self.status = CloudMappingStatus::Invalid;
+        let (problem, problem_codes) = format_invalid(codes);
+        self.problem = Some(problem);
+        self.problem_codes = problem_codes;
+    }
+}
+
+fn format_invalid(codes: &[&str]) -> (String, Vec<String>) {
+    let mut seen = BTreeSet::new();
+    let codes: Vec<&str> = codes.iter().copied().filter(|c| seen.insert(*c)).collect();
+    let mut texts = BTreeSet::new();
+    let problem = codes
+        .iter()
+        .map(|code| cloud_problem_text(code))
+        .filter(|text| texts.insert(text.clone()))
+        .collect::<Vec<_>>()
+        .join("；");
+    (problem, codes.into_iter().map(str::to_string).collect())
 }
 
 /// Diagnostic code of a team phrase whose id is empty, repeated in the table, or already
@@ -588,7 +905,11 @@ fn rule_position(path: &str) -> Option<usize> {
 /// case. Each active phrase gets the ids of the rules it replaces in `overrides` (in personal
 /// order); the result is their positions in `personal`, a rule counted once however many
 /// phrases cover it. Phrases in any other status replace nothing.
-fn mark_overrides(personal: &[Rule], states: &mut [CloudRuleState]) -> BTreeSet<usize> {
+fn mark_overrides(
+    personal: &[Rule],
+    states: &mut [CloudRuleState],
+    mapping_states: &mut [CloudMappingState],
+) -> BTreeSet<usize> {
     // Only rules whose lower-case values are equal can be the same trigger.
     let mut by_trigger: HashMap<(bool, String), Vec<usize>> = HashMap::new();
     for (position, rule) in personal.iter().enumerate().filter(|(_, rule)| rule.enabled) {
@@ -615,6 +936,22 @@ fn mark_overrides(personal: &[Rule], states: &mut [CloudRuleState]) -> BTreeSet<
             let mine = &personal[position];
             if state.rule.ignore_case || mine.ignore_case || mine.match_spec.value == value {
                 state.overrides.push(mine.id.clone());
+                replaced.insert(position);
+            }
+        }
+    }
+    for mapping in mapping_states
+        .iter_mut()
+        .filter(|m| m.status == CloudMappingStatus::Active)
+    {
+        let value = mapping.mapping.match_value.as_str();
+        let Some(positions) = by_trigger.get(&(false, value.to_lowercase())) else {
+            continue;
+        };
+        for &position in positions {
+            let mine = &personal[position];
+            if mapping.mapping.ignore_case || mine.ignore_case || mine.match_spec.value == value {
+                mapping.overrides.push(mine.id.clone());
                 replaced.insert(position);
             }
         }
@@ -698,14 +1035,14 @@ mod tests {
         table: Option<&CloudTable>,
         disabled_ids: &BTreeSet<String>,
     ) -> CloudMerge {
-        merge_cloud(personal, table, disabled_ids, &|_| true)
+        merge_cloud(personal, table, true, disabled_ids, &[], &|_| true)
     }
     fn rule_states(
         personal: &Config,
         table: Option<&CloudTable>,
         disabled_ids: &BTreeSet<String>,
     ) -> Vec<CloudRuleState> {
-        cloud_rule_states(personal, table, disabled_ids, &|_| true)
+        cloud_rule_states(personal, table, true, disabled_ids, &[], &|_| true).rules
     }
     fn statuses(merge: &CloudMerge) -> Vec<(String, CloudRuleStatus)> {
         merge
@@ -1840,7 +2177,7 @@ mod tests {
             asked.borrow_mut().push(asset.to_string());
             false
         };
-        let merged = merge_cloud(&mine, Some(&phrases), &none(), &missing);
+        let merged = merge_cloud(&mine, Some(&phrases), true, &none(), &[], &missing);
         assert_eq!(asked.borrow().as_slice(), [ASSET]);
         assert_eq!(merged.rules[0].status, CloudRuleStatus::Invalid);
         assert_eq!(merged.rules[0].problem_codes, [ASSET_MISSING]);
@@ -1852,9 +2189,10 @@ mod tests {
         assert_eq!(merged.rules[1].status, CloudRuleStatus::Active);
         assert!(merged.compiled.rule("mine").is_some());
         // Safe mode shows the same status.
-        let states = cloud_rule_states(&mine.config, Some(&phrases), &none(), &|_| false);
+        let states =
+            cloud_rule_states(&mine.config, Some(&phrases), true, &none(), &[], &|_| false).rules;
         assert_eq!(states[0].problem_codes, [ASSET_MISSING]);
-        let merged = merge_cloud(&mine, Some(&phrases), &none(), &|_| true);
+        let merged = merge_cloud(&mine, Some(&phrases), true, &none(), &[], &|_| true);
         assert_eq!(merged.rules[0].status, CloudRuleStatus::Active);
         assert_eq!(merged.rules[0].overrides, ["mine"]);
         assert!(merged.compiled.rule("cloud:img").is_some());
@@ -1882,15 +2220,169 @@ mod tests {
                 },
             ),
         ]);
-        let merged = merge_cloud(&personal(vec![]), Some(&phrases), &none(), &|asset| {
-            assert_eq!(asset, ASSET);
-            true
-        });
+        let merged = merge_cloud(
+            &personal(vec![]),
+            Some(&phrases),
+            true,
+            &none(),
+            &[],
+            &|asset| {
+                assert_eq!(asset, ASSET);
+                true
+            },
+        );
         assert_eq!(merged.rules[0].problem_codes, [IMAGE_ASSET]);
         assert_eq!(merged.rules[0].problem.as_deref(), Some("图片资源名无效"));
         assert_eq!(
             cloud_image_assets(&phrases).into_iter().collect::<Vec<_>>(),
             [ASSET]
         );
+    }
+
+    fn mapping(cloud_id: &str, trigger: &str) -> CloudMapping {
+        CloudMapping {
+            cloud_id: cloud_id.into(),
+            enabled: true,
+            group: "个人组".into(),
+            description: "自定义说明".into(),
+            ignore_case: false,
+            match_value: trigger.into(),
+            trigger_mode: TriggerMode::Terminator,
+            terminator: None,
+        }
+    }
+
+    #[test]
+    fn mapped_phrase_takes_over_trigger_and_follows_cloud_body() {
+        let mine = personal(vec![
+            text_rule("p-old", "tkdz", "personal old"),
+            text_rule("p-new", "tk", "personal new"),
+        ]);
+        let phrases = table(vec![text_rule("c1", "tkdz", "cloud v1")]);
+        let mappings = vec![mapping("c1", "tk")];
+        let merged = merge_cloud(&mine, Some(&phrases), true, &none(), &mappings, &|_| true);
+
+        // Original cloud trigger `tkdz` is no longer compiled; personal `p-old` stays active.
+        assert_eq!(merged.rules[0].status, CloudRuleStatus::Mapped);
+        assert!(merged.rules[0].mapped);
+        assert!(merged.rules[0].overrides.is_empty());
+        assert!(merged.compiled.rule("p-old").is_some());
+
+        // Mapped rule runs as `cloud:c1` with new trigger `tk` and overrides `p-new`.
+        assert_eq!(merged.mappings[0].status, CloudMappingStatus::Active);
+        assert_eq!(merged.mappings[0].overrides, ["p-new"]);
+        assert!(merged.compiled.rule("p-new").is_none());
+        let compiled_mapped = merged.compiled.rule("cloud:c1").unwrap();
+        assert_eq!(compiled_mapped.match_spec.value, "tk");
+        assert_eq!(compiled_mapped.group, "个人组");
+        assert_eq!(compiled_mapped.description, "自定义说明");
+
+        // Cloud body update propagates automatically.
+        let phrases_v2 = table(vec![text_rule("c1", "tkdz", "cloud v2")]);
+        let merged_v2 = merge_cloud(&mine, Some(&phrases_v2), true, &none(), &mappings, &|_| {
+            true
+        });
+        assert_eq!(
+            merged_v2.compiled.rule("cloud:c1").unwrap().action,
+            Action::Text {
+                method: OutputMethod::Paste,
+                source: ContentSource::inline("cloud v2")
+            }
+        );
+    }
+
+    #[test]
+    fn mapped_phrase_allows_disabled_source_and_respects_mapping_enabled() {
+        let mut cloud_off = text_rule("c1", "tkdz", "cloud body");
+        cloud_off.enabled = false;
+        let phrases = table(vec![cloud_off]);
+        let disabled = BTreeSet::from(["c1".to_string()]);
+        let mut m = mapping("c1", "tk");
+        // Even with cloud disabled and local disabled, mapping enabled=true compiles it.
+        let merged = merge_cloud(
+            &personal(vec![]),
+            Some(&phrases),
+            true,
+            &disabled,
+            std::slice::from_ref(&m),
+            &|_| true,
+        );
+        assert_eq!(merged.rules[0].status, CloudRuleStatus::Mapped);
+        assert_eq!(merged.mappings[0].status, CloudMappingStatus::Active);
+        assert!(merged.compiled.rule("cloud:c1").is_some());
+
+        // Mapping enabled=false keeps it out of engine and restores personal overrides.
+        m.enabled = false;
+        let mine = personal(vec![text_rule("p1", "tk", "mine")]);
+        let merged_off = merge_cloud(&mine, Some(&phrases), true, &disabled, &[m], &|_| true);
+        assert_eq!(merged_off.mappings[0].status, CloudMappingStatus::Disabled);
+        assert!(merged_off.compiled.rule("cloud:c1").is_none());
+        assert!(merged_off.compiled.rule("p1").is_some());
+    }
+
+    #[test]
+    fn mapped_phrase_keeps_unavailable_state_and_enforces_admission() {
+        let phrases = table(vec![text_rule("other", "oo", "ok")]);
+        let m = mapping("missing", "tk");
+        let merged = merge_cloud(
+            &personal(vec![]),
+            Some(&phrases),
+            true,
+            &none(),
+            std::slice::from_ref(&m),
+            &|_| true,
+        );
+        assert_eq!(
+            merged.mappings[0].status,
+            CloudMappingStatus::SourceUnavailable
+        );
+        assert!(merged.compiled.rule("cloud:missing").is_none());
+
+        // Subscription off -> SourceUnavailable and not compiled.
+        let phrases_with = table(vec![text_rule("missing", "tkdz", "body")]);
+        let merged_unsub = merge_cloud(
+            &personal(vec![]),
+            Some(&phrases_with),
+            false,
+            &none(),
+            std::slice::from_ref(&m),
+            &|_| true,
+        );
+        assert_eq!(
+            merged_unsub.mappings[0].status,
+            CloudMappingStatus::SourceUnavailable
+        );
+        assert!(merged_unsub.compiled.rule("cloud:missing").is_none());
+
+        // Cloud changes mapped phrase to include `{cliptext}` -> Invalid, not compiled.
+        let bad_phrases = table(vec![text_rule("missing", "tkdz", "{cliptext}")]);
+        let merged_bad = merge_cloud(
+            &personal(vec![]),
+            Some(&bad_phrases),
+            true,
+            &none(),
+            &[m],
+            &|_| true,
+        );
+        assert_eq!(merged_bad.mappings[0].status, CloudMappingStatus::Invalid);
+        assert_eq!(
+            merged_bad.mappings[0].problem_codes,
+            [LOCAL_DATA_PLACEHOLDER]
+        );
+        assert!(merged_bad.compiled.rule("cloud:missing").is_none());
+    }
+
+    #[test]
+    fn validate_cloud_mapping_checks_trigger_and_terminators() {
+        assert!(validate_cloud_mapping(&mapping("c1", "tk")).is_ok());
+        assert!(validate_cloud_mapping(&mapping("", "tk")).is_err());
+        assert!(validate_cloud_mapping(&mapping("c1", "")).is_err());
+        assert!(validate_cloud_mapping(&mapping("c1", &"a".repeat(65))).is_err());
+        let mut bad_term = mapping("c1", "tk");
+        bad_term.terminator = Some(Terminator {
+            keys: vec![],
+            consume: true,
+        });
+        assert!(validate_cloud_mapping(&bad_term).is_err());
     }
 }

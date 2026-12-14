@@ -2107,6 +2107,9 @@ input[aria-invalid='true'] {
 .cloud-status.active {
   color: var(--success);
 }
+.cloud-status.mapped {
+  color: var(--info);
+}
 .cloud-status.invalid {
   color: var(--danger);
 }
@@ -2128,17 +2131,45 @@ td .cloud-problem {
   overflow: hidden;
 }
 /* Both batch actions belong together; 我的指令 keeps 删除 apart at the end. */
+.cloud-batch {
+  flex-wrap: wrap;
+}
 .cloud-batch button:last-child {
   margin-left: 0;
 }
 .unreadable-row .cloud-status {
   margin-left: 8px;
 }
-/* 「被团队话术覆盖」 on a rule of 我的指令. */
+/* 「被团队话术覆盖」与映射徽标 on a rule of 我的指令. */
 .markers i.overridden {
   color: var(--info);
   background: var(--info-soft);
   border-color: var(--info-border);
+}
+.markers i.cloud-mapped {
+  color: var(--accent-soft-text);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+.markers i.mapping-unavailable {
+  color: var(--warning);
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+}
+.markers i.mapping-invalid {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.mapping-status-banner {
+  margin-bottom: 12px;
+}
+.mapping-readonly-note {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+}
+.mapping-source-body {
+  padding: 0;
 }
 .cloud-guide p {
   max-width: 460px;

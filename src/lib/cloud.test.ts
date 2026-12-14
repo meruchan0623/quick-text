@@ -4,6 +4,7 @@ import {
   actionBody,
   AUTO_SYNC_MINUTES,
   autoSyncLabel,
+  canMapPhrase,
   cloudErrorNames,
   cloudErrorText,
   cloudRows,
@@ -12,9 +13,10 @@ import {
   cloudStatusNames,
   overriddenIds,
   overridingPhrases,
-  phraseCopy,
+  planCloudMapping,
   syncTime,
   triggerText,
+  validateMappingDraft,
 } from './cloud';
 import type { ReadableRule } from './rules';
 
@@ -54,6 +56,7 @@ describe('labels', () => {
   it('names every status of §4 and tags a newer one as other', () => {
     expect(Object.keys(cloudStatusNames)).toEqual([
       'active',
+      'mapped',
       'disabled_remote',
       'disabled_local',
       'invalid',
@@ -251,9 +254,9 @@ describe('detail texts', () => {
   });
 });
 
-describe('phraseCopy (「复制到我的指令」 whitelist)', () => {
-  const row = (r: unknown, status: CloudRuleEntry['status'] = 'active') => {
-    const [only] = cloudRows(state([{ id: 'x', rule: r, status, disabled_local: false }]));
+describe('canMapPhrase and planCloudMapping (「映射到我的指令」)', () => {
+  const row = (r: unknown, status: CloudRuleEntry['status'] = 'active', id = 'x') => {
+    const [only] = cloudRows(state([{ id, rule: r, status, disabled_local: false }]));
     if (!only) throw new Error('no row');
     return only;
   };
@@ -263,126 +266,85 @@ describe('phraseCopy (「复制到我的指令」 whitelist)', () => {
     source: { type: 'inline', value },
   });
 
-  it('takes over only the safe fields, rebuilt, and drops the rest', () => {
-    const hostile = {
-      ...rule('x', 'tk', { group: '售后', description: '说明', ignore_case: true }),
-      enabled: false,
-      terminator: { keys: ['enter', 'semicolon', 'tab', 'space', 'semicolon'], consume: false },
-      ime_erasure: 'backspace',
-      action: text('您好 {0:yyyy-MM-dd}', 'keys'),
-      parameter: { type: 'fixed', value: 'p' },
-      notification: { enabled: true, message: '提示' },
-      future_field: { run: 'calc.exe' },
-    };
-    const { copy, reason } = phraseCopy(row(hostile, 'disabled_remote'));
-    expect(reason).toBeNull();
-    expect(copy).toEqual({
-      match: { kind: 'literal', value: 'tk' },
-      ignore_case: true,
-      trigger_mode: 'terminator',
-      terminator: { keys: ['semicolon', 'space'], consume: false },
-      group: '售后',
-      description: '说明',
-      action: {
-        type: 'text',
-        method: 'keys',
-        source: { type: 'inline', value: '您好 {0:yyyy-MM-dd}' },
+  it('admits all cloud-allowed action types regardless of active/disabled status', () => {
+    for (const status of ['active', 'disabled_remote', 'disabled_local'] as const)
+      expect(canMapPhrase(row(rule('x', 'a'), status)).reason, status).toBeNull();
+    for (const action of [
+      { type: 'open', target: 'https://example.com', args: [], working_directory: null },
+      { type: 'html', html: '<b>a</b>', plain_text: 'a' },
+      { type: 'hotkey', keys: [{ type: 'named', name: 'Enter' }] },
+      { type: 'send_keys', source: { type: 'inline', value: '^a' }, syntax_variables: [] },
+      {
+        type: 'steps',
+        plan: { steps: [{ operation: { type: 'text', text: 'ok', method: 'paste' } }] },
       },
-    });
-    // Rebuilt, not shared with what the server sent.
-    expect(copy?.action).not.toBe(hostile.action);
+      { type: 'image', asset: `${'0123456789abcdef'.repeat(4)}.webp`, name: '图.webp' },
+    ]) {
+      expect(canMapPhrase(row({ ...rule('x', 'a'), action })).mappable).toBe(true);
+    }
+    expect(canMapPhrase(row(rule('x', 'a'), 'invalid')).reason).toMatch(/无法使用/);
   });
 
-  it('falls back to the default keys without 空格 or 分号, and for an immediate phrase', () => {
-    const only = (r: ReadableRule) => phraseCopy(row(r)).copy?.terminator;
-    expect(
-      only(rule('x', 'a', { terminator: { keys: ['enter', 'tab'], consume: true } })),
-    ).toBeNull();
-    expect(
-      only(
-        rule('x', 'a', {
-          trigger_mode: 'immediate',
-          terminator: { keys: ['space'], consume: true },
-        }),
-      ),
-    ).toBeNull();
-    expect(only(rule('x', 'a'))).toBeNull();
-  });
-
-  it('copies fixed text whatever the status says, except invalid', () => {
-    for (const status of ['active', 'disabled_remote', 'disabled_local'] as const)
-      expect(phraseCopy(row(rule('x', 'a'), status)).reason, status).toBeNull();
-    expect(phraseCopy(row(rule('x', 'a'), 'invalid')).reason).toMatch(/无法使用/);
-  });
-
-  it('refuses anything but fixed inline text, judged by the action, not the status', () => {
+  it('refuses disallowed actions, placeholders, regex, empty trigger, and unreadable rows', () => {
     const refused = (r: unknown, status: CloudRuleEntry['status'] = 'active') =>
-      phraseCopy(row(r, status)).reason;
-    // An enabled open action that the merge refused: never copied.
-    expect(
-      refused(
-        { ...rule('x', 'a'), action: { type: 'open', target: 'cmd.exe', args: [] } },
-        'invalid',
-      ),
-    ).toMatch(/无法使用/);
-    // Statuses decided before the action is checked do not let it through either.
-    for (const status of ['active', 'disabled_remote', 'disabled_local'] as const)
-      expect(
-        refused(
-          { ...rule('x', 'a'), action: { type: 'open', target: 'cmd.exe', args: [] } },
-          status,
-        ),
-      ).toMatch(/打开网页、文件或程序/);
-    expect(
-      refused({
-        ...rule('x', 'a'),
-        action: { type: 'send_keys', source: { type: 'inline', value: '^a' } },
-      }),
-    ).toMatch(/文字与按键组合/);
+      canMapPhrase(row(r, status)).reason;
+    expect(refused({ ...rule('x', 'a'), action: { type: 'common', function: 'f' } })).toMatch(
+      /不通过团队话术同步运行/,
+    );
     expect(
       refused({
         ...rule('x', 'a'),
         action: { type: 'text', method: 'paste', source: { type: 'file', path: 'C:/secret.txt' } },
       }),
-    ).toMatch(/不是直接写在话术里/);
+    ).toMatch(/不能读取本机文件或变量/);
+    expect(
+      refused({
+        ...rule('x', 'a'),
+        action: {
+          type: 'send_keys',
+          source: { type: 'inline', value: '^a' },
+          syntax_variables: ['v'],
+        },
+      }),
+    ).toMatch(/不能读取本机文件或变量/);
     expect(refused(rule('x', 'a', { match: { kind: 'regex', value: 'a+' } }))).toMatch(/正则/);
     expect(refused(rule('x', ''))).toMatch(/没有缩写/);
     expect(refused({ id: 'x', action: { type: 'from_0_9' } })).toMatch(/无法读取/);
-  });
-
-  it('copies a picture rebuilt, and only with a well-formed asset', () => {
-    const asset = `${'0123456789abcdef'.repeat(4)}.webp`;
-    const action = { type: 'image', asset, name: '二维码.png' };
-    const phrase = { ...rule('x', 'a'), action };
-    const { copy, reason } = phraseCopy(row(phrase, 'disabled_remote'));
-    expect(reason).toBeNull();
-    expect(copy?.action).toEqual(action);
-    expect(copy?.action).not.toBe(action);
-    expect(phraseCopy(row({ ...phrase, action: { type: 'image', asset } })).copy?.action).toEqual({
-      type: 'image',
-      asset,
-      name: '',
-    });
-    for (const bad of ['', '../secret.png', `${'A'.repeat(64)}.png`, `${'a'.repeat(64)}.jpeg`])
-      expect(
-        phraseCopy(row({ ...phrase, action: { type: 'image', asset: bad, name: '' } })).reason,
-        bad,
-      ).toMatch(/图片资源名称/);
-    expect(phraseCopy(row(phrase, 'invalid')).reason).toMatch(/无法使用/);
-    // Only the picture and fixed text: the refusal says so.
-    expect(
-      phraseCopy(row({ ...rule('x', 'a'), action: { type: 'html', html: 'a', plain_text: 'a' } }))
-        .reason,
-    ).toBe(
-      '这条的操作是「粘贴带格式的文字」；团队话术只能复制输出固定文字（纯文本）或粘贴图片的。',
-    );
-  });
-
-  it('refuses text that reads the clipboard, the selection or a parameter', () => {
     for (const value of ['订单 {cliptext}', '{selection}', '你好 {param:name}'])
-      expect(phraseCopy(row({ ...rule('x', 'a'), action: text(value) })).reason, value).toMatch(
-        /剪贴板/,
+      expect(refused({ ...rule('x', 'a'), action: text(value) }), value).toMatch(
+        /团队话术只输出固定文字/,
       );
-    expect(phraseCopy(row({ ...rule('x', 'a'), action: text('{0:HH:mm} 见') })).reason).toBeNull();
+    expect(refused({ ...rule('x', 'a'), action: text('{0:HH:mm} 见') })).toBeNull();
+  });
+
+  it('plans batch mapping with deduplication, mapped skips, and ineligible reasons', () => {
+    const r1 = row(rule('c1', 'a'), 'active', 'c1');
+    const r2 = row(rule('c2', 'b'), 'mapped', 'c2');
+    const r3 = row(rule('c3', 'c', { match: { kind: 'regex', value: '(c' } }), 'invalid', 'c3');
+    const plan = planCloudMapping([r1, r1, r2, r3]);
+    expect(plan.toMap.map((r) => r.entry.id)).toEqual(['c1']);
+    expect(plan.alreadyMapped.map((r) => r.entry.id)).toEqual(['c2']);
+    expect(plan.ineligible.map((i) => i.row.entry.id)).toEqual(['c3']);
+  });
+
+  it('validates mapping draft trigger and terminators', () => {
+    const base = {
+      cloud_id: 'c1',
+      enabled: true,
+      group: '',
+      description: '',
+      ignore_case: false,
+      match_value: 'tk',
+      trigger_mode: 'terminator' as const,
+      terminator: null,
+    };
+    expect(validateMappingDraft(base)).toEqual([]);
+    expect(validateMappingDraft({ ...base, match_value: '' })[0]?.message).toContain('不能为空');
+    expect(validateMappingDraft({ ...base, match_value: 'a'.repeat(65) })[0]?.message).toContain(
+      '64',
+    );
+    expect(
+      validateMappingDraft({ ...base, terminator: { keys: [], consume: true } })[0]?.message,
+    ).toContain('触发键');
   });
 });

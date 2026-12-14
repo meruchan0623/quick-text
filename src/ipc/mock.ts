@@ -11,7 +11,12 @@
 // &mock-update=available|none|error (in-app update check, src/lib/update.ts; default available).
 // In the preview the backend is also reachable as `globalThis.quickerMock` for manual pokes
 // (e.g. `quickerMock.recordExecution({ outcome: 'dropped_busy' })`).
-import { AUTO_SYNC_MINUTES } from '../lib/cloud';
+import {
+  AUTO_SYNC_MINUTES,
+  CLOUD_MAX_BODY_CHARS,
+  CLOUD_MAX_TRIGGER_CHARS,
+  LOCAL_INPUT_PLACEHOLDERS,
+} from '../lib/cloud';
 import { isReadableRule } from '../lib/rules';
 import { UPDATE_PROGRESS_EVENT } from '../lib/update';
 import type { UpdateCheck, UpdateDownload, UpdateInfo, UpdateProgress } from '../lib/update';
@@ -23,6 +28,9 @@ import type {
   Capability,
   CapabilityStatus,
   CloudError,
+  CloudMapping,
+  CloudMappingBatchPatch,
+  CloudMappingEntry,
   CloudRuleEntry,
   CloudState,
   CloudStatus,
@@ -220,6 +228,7 @@ export interface MockCloudPrefs {
   key: string;
   auto_sync_minutes: number;
   disabled_ids: string[];
+  mappings: CloudMapping[];
 }
 
 const cloudText = (value: string) => ({
@@ -319,13 +328,41 @@ const sampleCloudTable = (): MockCloudTable => ({
  * can. JavaScript's RegExp stands in for the backend's lenient compile.
  */
 function cloudProblem(rule: MockRule): string | null {
-  if (rule.match.kind !== 'regex') return null;
-  try {
-    new RegExp(rule.match.value);
-    return null;
-  } catch {
-    return '缩写的正则表达式写法有误，无法使用。';
+  if (rule.match.kind !== 'literal') return '团队话术只支持普通缩写，不支持正则';
+  if (!rule.match.value) return '缩写为空';
+  if (Array.from(rule.match.value).length > CLOUD_MAX_TRIGGER_CHARS)
+    return `缩写超过 ${CLOUD_MAX_TRIGGER_CHARS} 个字符`;
+  if (
+    rule.terminator &&
+    (rule.terminator.keys.length === 0 || rule.terminator.keys.some((k) => k === ''))
+  )
+    return '结束键设置无效';
+  const action = rule.action;
+  const type = typeof action.type === 'string' ? action.type : '';
+  if (['none', 'reusable', 'common', 'quicker'].includes(type)) {
+    return '这类操作不通过团队话术同步运行；可导出配置包后导入「我的指令」，审阅后启用';
   }
+  if (type === 'text' || type === 'send_keys') {
+    const source = (action.source ?? {}) as Record<string, unknown>;
+    const value = typeof source.value === 'string' ? source.value : '';
+    if (source.type !== 'inline') return '团队话术只能使用自带的内容，不能读取本机文件或变量';
+    if (Array.from(value).length > CLOUD_MAX_BODY_CHARS)
+      return `正文超过 ${CLOUD_MAX_BODY_CHARS} 个字符`;
+    if (LOCAL_INPUT_PLACEHOLDERS.some((p) => value.includes(p)))
+      return '正文含 {cliptext}、{selection} 或 {param:…}，团队话术只输出固定文字';
+  }
+  if (type === 'html') {
+    const html = typeof action.html === 'string' ? action.html : '';
+    const plain = typeof action.plain_text === 'string' ? action.plain_text : '';
+    if (
+      Array.from(html).length > CLOUD_MAX_BODY_CHARS ||
+      Array.from(plain).length > CLOUD_MAX_BODY_CHARS
+    )
+      return `正文超过 ${CLOUD_MAX_BODY_CHARS} 个字符`;
+    if (LOCAL_INPUT_PLACEHOLDERS.some((p) => html.includes(p) || plain.includes(p)))
+      return '正文含 {cliptext}、{selection} 或 {param:…}，团队话术只输出固定文字';
+  }
+  return null;
 }
 
 // get_capabilities as crates/platform/src/capabilities.rs builds it: per row, whether an adapter
@@ -507,6 +544,7 @@ export class MockBackend {
       key: subscribed ? 'mock-sync-key' : '',
       auto_sync_minutes: 30,
       disabled_ids: subscribed ? ['mock-cloud-5'] : [],
+      mappings: [],
     };
     this.cloudCache = subscribed ? sampleCloudTable() : null;
     const refused: CloudError = {
@@ -1067,6 +1105,132 @@ export class MockBackend {
       this.#pushCloud();
       return this.#cloudState();
     },
+    map_cloud_rules: (args) => {
+      const ids = Array.isArray(args.ids)
+        ? args.ids.filter((id): id is string => typeof id === 'string')
+        : [];
+      const table = this.cloudPrefs.enabled ? this.cloudCache : null;
+      const existing = new Set(this.cloudPrefs.mappings.map((m) => m.cloud_id));
+      const added: CloudMapping[] = [];
+      for (const id of ids) {
+        if (!id.trim() || existing.has(id)) continue;
+        const source = table?.rules.find((r) => r.id === id);
+        if (!source || cloudProblem(source) !== null) continue;
+        existing.add(id);
+        added.push({
+          cloud_id: source.id,
+          enabled: true,
+          group: source.group,
+          description: source.description,
+          ignore_case: source.ignore_case,
+          match_value: source.match.value,
+          trigger_mode: source.trigger_mode === 'immediate' ? 'immediate' : 'terminator',
+          terminator: source.terminator
+            ? {
+                keys: [...source.terminator.keys],
+                consume: (source.terminator as { consume?: boolean }).consume ?? true,
+              }
+            : null,
+        });
+      }
+      this.cloudPrefs = {
+        ...this.cloudPrefs,
+        mappings: [...this.cloudPrefs.mappings, ...added],
+      };
+      this.#pushCloud();
+      return this.#cloudState();
+    },
+    unmap_cloud_rules: (args) => {
+      const ids = new Set(
+        Array.isArray(args.ids)
+          ? args.ids.filter((id): id is string => typeof id === 'string')
+          : [],
+      );
+      this.cloudPrefs = {
+        ...this.cloudPrefs,
+        mappings: this.cloudPrefs.mappings.filter((m) => !ids.has(m.cloud_id)),
+      };
+      this.#pushCloud();
+      return this.#cloudState();
+    },
+    update_cloud_mapping: (args) => {
+      const mapping = args.mapping as CloudMapping | undefined;
+      if (!mapping || typeof mapping.cloud_id !== 'string') {
+        this.#fail(
+          {
+            code: 'validation',
+            detail: {
+              diagnostics: [diagnostic('rule_id', '映射来源编号不能为空', 'mapping.cloud_id')],
+            },
+          },
+          '',
+        );
+      }
+      const errors: Diagnostic[] = [];
+      if (!mapping.match_value)
+        errors.push(diagnostic('match_empty', '缩写词不能为空', 'mapping.match_value'));
+      else if (Array.from(mapping.match_value).length > CLOUD_MAX_TRIGGER_CHARS)
+        errors.push(
+          diagnostic(
+            'match_too_long',
+            `缩写词超过 ${CLOUD_MAX_TRIGGER_CHARS} 个字符`,
+            'mapping.match_value',
+          ),
+        );
+      if (
+        mapping.terminator &&
+        (mapping.terminator.keys.length === 0 || mapping.terminator.keys.some((k) => k === ''))
+      )
+        errors.push(
+          diagnostic(
+            'terminator',
+            '自定义触发键不能为空，请至少选择 1 个触发键或改用默认触发键',
+            'mapping.terminator',
+          ),
+        );
+      if (errors.length > 0)
+        this.#fail({ code: 'validation', detail: { diagnostics: errors } }, '');
+      const index = this.cloudPrefs.mappings.findIndex((m) => m.cloud_id === mapping.cloud_id);
+      if (index < 0)
+        this.#fail(
+          {
+            code: 'validation',
+            detail: {
+              diagnostics: [
+                diagnostic('not_found', '映射记录不存在，可能已被取消映射', 'mapping.cloud_id'),
+              ],
+            },
+          },
+          '',
+        );
+      this.cloudPrefs = {
+        ...this.cloudPrefs,
+        mappings: this.cloudPrefs.mappings.map((m, i) => (i === index ? clone(mapping) : m)),
+      };
+      this.#pushCloud();
+      return this.#cloudState();
+    },
+    batch_update_cloud_mappings: (args) => {
+      const ids = new Set(
+        Array.isArray(args.ids)
+          ? args.ids.filter((id): id is string => typeof id === 'string')
+          : [],
+      );
+      const patch = (args.patch ?? {}) as CloudMappingBatchPatch;
+      this.cloudPrefs = {
+        ...this.cloudPrefs,
+        mappings: this.cloudPrefs.mappings.map((m) => {
+          if (!ids.has(m.cloud_id)) return m;
+          return {
+            ...m,
+            enabled: typeof patch.enabled === 'boolean' ? patch.enabled : m.enabled,
+            group: typeof patch.group === 'string' ? patch.group : m.group,
+          };
+        }),
+      };
+      this.#pushCloud();
+      return this.#cloudState();
+    },
     // In-app updates (src-tauri/src/commands/update.rs); camelCase arguments.
     app_version: () => MOCK_APP_VERSION,
     check_update: () => this.#checkUpdate(),
@@ -1115,27 +1279,133 @@ export class MockBackend {
   /** CloudState now, the statuses merged against the active config as §4 orders them. */
   #cloudState(): CloudState {
     const prefs = this.cloudPrefs;
-    const table = this.cloudCache;
+    const table = prefs.enabled ? this.cloudCache : null;
     const disabled = new Set(prefs.disabled_ids);
+    const mappedIds = new Set(prefs.mappings.map((m) => m.cloud_id));
     const personal = this.active.rules.filter(isMockRule).filter((r) => r.enabled);
-    const same = (a: MockRule, b: MockRule) =>
-      a.match.kind === b.match.kind &&
-      (a.ignore_case || b.ignore_case
-        ? a.match.value.toLowerCase() === b.match.value.toLowerCase()
-        : a.match.value === b.match.value);
-    const rules = (table?.rules ?? []).map((rule): CloudRuleEntry => {
+    const sameTrigger = (
+      aKind: string,
+      aVal: string,
+      aIgnore: boolean,
+      bKind: string,
+      bVal: string,
+      bIgnore: boolean,
+    ) =>
+      aKind === bKind &&
+      (aIgnore || bIgnore ? aVal.toLowerCase() === bVal.toLowerCase() : aVal === bVal);
+    const firstSource = new Map<string, number>();
+    (table?.rules ?? []).forEach((r, idx) => {
+      if (!firstSource.has(r.id)) firstSource.set(r.id, idx);
+    });
+
+    const rules = (table?.rules ?? []).map((rule, idx): CloudRuleEntry => {
       const local = disabled.has(rule.id);
-      const entry = { id: rule.id, rule: clone(rule), disabled_local: local };
-      if (!rule.enabled) return { ...entry, status: 'disabled_remote' };
-      if (local) return { ...entry, status: 'disabled_local' };
+      const isMappedPrimary = mappedIds.has(rule.id) && firstSource.get(rule.id) === idx;
+      const entry = {
+        id: rule.id,
+        rule: clone(rule),
+        disabled_local: local,
+        mapped: isMappedPrimary,
+      };
       const problem = cloudProblem(rule);
+      if (isMappedPrimary) {
+        if (problem !== null) return { ...entry, status: 'invalid', problem };
+        return { ...entry, status: 'mapped' };
+      }
+      if (!rule.enabled)
+        return problem !== null
+          ? { ...entry, status: 'disabled_remote', map_problem: problem }
+          : { ...entry, status: 'disabled_remote' };
+      if (local)
+        return problem !== null
+          ? { ...entry, status: 'disabled_local', map_problem: problem }
+          : { ...entry, status: 'disabled_local' };
       if (problem !== null) return { ...entry, status: 'invalid', problem };
       // Only a phrase that runs takes the place of the personal rules with its abbreviation.
-      const overrides = personal.filter((p) => same(p, rule)).map((p) => p.id);
+      const overrides = personal
+        .filter((p) =>
+          sameTrigger(
+            p.match.kind,
+            p.match.value,
+            p.ignore_case,
+            rule.match.kind,
+            rule.match.value,
+            rule.ignore_case,
+          ),
+        )
+        .map((p) => p.id);
       return overrides.length > 0
         ? { ...entry, status: 'active', overrides }
         : { ...entry, status: 'active' };
     });
+
+    const unavailableReason = !prefs.enabled
+      ? '团队话术同步已关闭，映射暂不可用'
+      : table === null
+        ? '尚未同步到团队话术，来源暂不可用'
+        : '团队话术中已找不到对应来源，无法触发';
+    const mappings: CloudMappingEntry[] = prefs.mappings.map((m) => {
+      const srcIdx = firstSource.get(m.cloud_id);
+      const source = srcIdx !== undefined ? table?.rules[srcIdx] : undefined;
+      if (!source) {
+        return {
+          mapping: clone(m),
+          status: 'source_unavailable',
+          problem: unavailableReason,
+        };
+      }
+      if (!m.enabled) {
+        return {
+          mapping: clone(m),
+          status: 'disabled',
+          source_rule: clone(source),
+        };
+      }
+      const effective: MockRule = {
+        ...clone(source),
+        enabled: true,
+        group: m.group,
+        description: m.description,
+        ignore_case: m.ignore_case,
+        match: { kind: 'literal', value: m.match_value },
+        trigger_mode: m.trigger_mode,
+        terminator: m.terminator,
+      };
+      const problem = cloudProblem(effective);
+      if (problem !== null) {
+        return {
+          mapping: clone(m),
+          status: 'invalid',
+          source_rule: clone(source),
+          problem,
+        };
+      }
+      const overrides = personal
+        .filter((p) =>
+          sameTrigger(
+            p.match.kind,
+            p.match.value,
+            p.ignore_case,
+            'literal',
+            m.match_value,
+            m.ignore_case,
+          ),
+        )
+        .map((p) => p.id);
+      return overrides.length > 0
+        ? {
+            mapping: clone(m),
+            status: 'active',
+            source_rule: clone(source),
+            overrides,
+          }
+        : {
+            mapping: clone(m),
+            status: 'active',
+            source_rule: clone(source),
+          };
+    });
+
     return {
       settings: {
         enabled: prefs.enabled,
@@ -1150,6 +1420,7 @@ export class MockBackend {
         unreadable_count: table?.unreadable ?? 0,
       },
       rules,
+      mappings,
     };
   }
 

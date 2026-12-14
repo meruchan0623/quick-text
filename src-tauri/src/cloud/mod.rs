@@ -19,10 +19,13 @@ mod cache;
 mod fetch;
 mod sync;
 
-pub use sync::{apply_settings, init, set_rules_disabled, start, sync, CloudSync, Trigger};
+pub use sync::{
+    apply_settings, batch_update_mappings, init, map_rules, set_rules_disabled, start, sync,
+    unmap_rules, update_mapping, CloudSync, Trigger,
+};
 
 use crate::{events::CloudSink, store::prefs::CloudPrefs, store::Store};
-use quicker_domain::{CloudRuleState, CloudTable};
+use quicker_domain::{CloudMappingState, CloudRuleState, CloudTable};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -86,6 +89,17 @@ pub struct CloudState {
     /// Every readable team phrase with its status, in download order; empty while the
     /// subscription is off.
     pub rules: Vec<CloudRuleState>,
+    /// Team phrases mapped into「我的指令」, in mapping order.
+    pub mappings: Vec<CloudMappingState>,
+}
+
+/// Partial update for `batch_update_cloud_mappings`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CloudMappingBatchPatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// The settings as the frontend sees them: the key only as `has_key`.
@@ -175,6 +189,8 @@ pub struct CloudData {
     pub status: SyncStatus,
     /// The statuses of the last merge (`Store::apply_engine`).
     pub rules: Vec<CloudRuleState>,
+    /// The mapping statuses of the last merge (`Store::apply_engine`).
+    pub mappings: Vec<CloudMappingState>,
     /// Raised by every settings change: a download that started before it is
     /// discarded instead of installed.
     pub epoch: u64,
@@ -219,6 +235,7 @@ impl Store {
                 unreadable_count: table.map_or(0, |table| table.unreadable_count),
             },
             rules: cloud.rules.clone(),
+            mappings: cloud.mappings.clone(),
         }
     }
 

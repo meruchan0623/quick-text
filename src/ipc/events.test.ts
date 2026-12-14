@@ -839,4 +839,27 @@ describe('CloudSync (team phrases)', () => {
     expect(listened).toHaveLength(2);
     act(() => root.unmount());
   });
+
+  it('dispatches mapping commands and keeps pending state serialized', async () => {
+    const { backend, cloud } = cloudSetup();
+    await cloud.start();
+    const s1 = await cloud.mapRules(['mock-cloud-1']);
+    expect(s1.mappings).toHaveLength(1);
+    const mapping = s1.mappings?.[0]?.mapping;
+    if (!mapping) throw new Error('missing mapping');
+    const s2 = await cloud.updateMapping({ ...mapping, description: '新说明' });
+    expect(s2.mappings?.[0]?.mapping.description).toBe('新说明');
+    const s3 = await cloud.batchUpdateMappings(['mock-cloud-1'], { enabled: false, group: '新组' });
+    expect(s3.mappings?.[0]?.status).toBe('disabled');
+    expect(s3.mappings?.[0]?.mapping.group).toBe('新组');
+    const s4 = await cloud.unmapRules(['mock-cloud-1']);
+    expect(s4.mappings).toEqual([]);
+    expect(backend.calls.map((c) => c.command)).toEqual([
+      'get_cloud_state',
+      'map_cloud_rules',
+      'update_cloud_mapping',
+      'batch_update_cloud_mappings',
+      'unmap_cloud_rules',
+    ]);
+  });
 });

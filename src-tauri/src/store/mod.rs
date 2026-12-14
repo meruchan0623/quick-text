@@ -275,6 +275,14 @@ impl Store {
     pub fn personal_rule_ids(&self) -> PersonalRuleIds {
         self.personal_ids.clone()
     }
+    pub(crate) fn personal_rule_id_strings(&self) -> BTreeSet<String> {
+        self.personal_compiled
+            .config
+            .rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect()
+    }
     /// Takes `compiled` (of the new `active`) as the personal base of the
     /// engine and its rule ids; the caller then loads the engine.
     fn set_personal(&mut self, compiled: CompiledConfig) {
@@ -315,19 +323,37 @@ impl Store {
     /// configuration and bumps the generation itself, as before.
     pub(crate) fn apply_engine(&mut self) {
         let table = self.cloud.table();
+        let subscribed = self.cloud.prefs.enabled;
         let disabled = self.cloud.disabled_ids();
+        let mappings = &self.cloud.prefs.mappings;
         let dir = &self.dir;
         let assets = |asset: &str| crate::assets::contains(dir, asset);
         let compiled = if self.safe_mode.is_some() {
             // Team phrases do not run in safe mode: their statuses are shown, but
             // nothing of theirs is compiled until safe mode ends (this is called
             // again then, `set_safe_mode`).
-            self.cloud.rules =
-                cloud_rule_states(&self.personal_compiled.config, table, &disabled, &assets);
+            let states = cloud_rule_states(
+                &self.personal_compiled.config,
+                table,
+                subscribed,
+                &disabled,
+                mappings,
+                &assets,
+            );
+            self.cloud.rules = states.rules;
+            self.cloud.mappings = states.mappings;
             self.personal_compiled.clone()
         } else {
-            let merge = merge_cloud(&self.personal_compiled, table, &disabled, &assets);
+            let merge = merge_cloud(
+                &self.personal_compiled,
+                table,
+                subscribed,
+                &disabled,
+                mappings,
+                &assets,
+            );
             self.cloud.rules = merge.rules;
+            self.cloud.mappings = merge.mappings;
             merge.compiled
         };
         let config = compiled.config.clone();

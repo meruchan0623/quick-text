@@ -79,6 +79,46 @@ describe('ruleSummary', () => {
       team: null,
     });
   });
+
+  it('counts mapped phrases in mine without double counting in team', () => {
+    const c = config([rule('a'), rule('b')]);
+    const team: CloudState = {
+      ...cloud([phrase('p1', 'mapped'), phrase('p2', 'active')]),
+      mappings: [
+        {
+          mapping: {
+            cloud_id: 'p1',
+            enabled: true,
+            group: '',
+            description: '',
+            ignore_case: false,
+            match_value: 'a',
+            trigger_mode: 'terminator',
+            terminator: null,
+          },
+          status: 'active',
+          overrides: ['a'],
+        },
+        {
+          mapping: {
+            cloud_id: 'p3',
+            enabled: true,
+            group: '',
+            description: '',
+            ignore_case: false,
+            match_value: 'gone',
+            trigger_mode: 'terminator',
+            terminator: null,
+          },
+          status: 'source_unavailable',
+        },
+      ],
+    };
+    expect(ruleSummary(c, team)).toEqual({
+      mine: { active: 2, total: 4 },
+      team: { active: 1, total: 2 },
+    });
+  });
 });
 
 describe('summaryText', () => {
