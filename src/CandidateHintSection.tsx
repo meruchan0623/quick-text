@@ -100,7 +100,7 @@ export default function CandidateHintSection({
           <button type="button" disabled={disabled} onClick={preview}>
             预览效果
           </button>
-          <p className="muted">停止输入后保留的时间，1–10 秒，默认 2 秒。</p>
+          <p className="muted">停止输入后保留的时间，1–10 秒，默认 3 秒。</p>
         </div>
       )}
       {error && (

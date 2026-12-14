@@ -85,7 +85,7 @@ impl Default for AppPrefs {
 
 /// Bounds of `app.candidate_hint.duration_ms`: 1 to 10 seconds.
 pub const HINT_DURATION_MS: RangeInclusive<u64> = 1000..=10_000;
-pub const DEFAULT_HINT_DURATION_MS: u64 = 2000;
+pub const DEFAULT_HINT_DURATION_MS: u64 = 3000;
 
 /// `app.candidate_hint`: whether the typing hint shows, and for how long after the last key.
 /// Read field by field like [`ClipboardPrefs`]: a wrong value takes its default and never
