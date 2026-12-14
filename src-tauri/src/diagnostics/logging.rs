@@ -231,6 +231,7 @@
 //! | `autoupdate.download_failed` | warn | download or signature check of an update failed; error |
 //! | `autoupdate.ready` | info | an update is downloaded and verified; version |
 //! | `autoupdate.tray_failed` | warn | the 「重启以更新」 tray entry could not be added; error |
+//! | `autoupdate.toast_failed` | warn | the bottom-right update toast could not be shown (a notification is shown instead); error |
 //! | `autoupdate.install` | info | installing an update from the tray, then restarting; version |
 //! | `autoupdate.install_on_exit` | info | installing a downloaded update after 「退出全部」; version |
 //! | `autoupdate.install_failed` | warn | installing an update failed; error |
