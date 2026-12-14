@@ -859,7 +859,9 @@ describe('设置 page', () => {
       expect(button(container, removed)).toBeUndefined();
     const toggle = button(container, '设置');
     expect(toggle?.querySelector('.settings-icon')).not.toBeNull();
-    expect(toggle?.nextElementSibling?.className).toBe('header-summary');
+    expect(toggle?.nextElementSibling?.className).toBe('playground-anchor');
+    expect(toggle?.nextElementSibling?.querySelector('.playground-toggle')).not.toBeNull();
+    expect(toggle?.nextElementSibling?.nextElementSibling?.className).toBe('header-summary');
     expect(toggle?.getAttribute('aria-pressed')).toBe('false');
 
     await click(mounted, '设置');
@@ -890,6 +892,12 @@ describe('设置 page', () => {
       '更新',
       '日志',
     ]);
+    const grid = page?.querySelector('.settings-grid');
+    expect(grid?.querySelector('.settings-col-main')).not.toBeNull();
+    expect(grid?.querySelector('.settings-col-side')).not.toBeNull();
+    const historyCard = page?.querySelector('.settings-history-card');
+    expect(historyCard).not.toBeNull();
+    expect(grid?.contains(historyCard ?? null)).toBe(false);
     expect(page?.querySelector('.license')?.textContent).toBe(
       'Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md · GitHub 项目',
     );
@@ -4547,7 +4555,7 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     const mounted = await mountCloud();
     const { backend, container } = mounted;
     await switchTo(mounted, '团队话术');
-    await clickIn(mounted, cloudRow(container, 'tnh') ?? null, '映射到我的指令');
+    await clickIn(mounted, cloudRow(container, 'tnh') ?? null, '映射');
     await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(1));
     expect(callsOf(backend, 'save_config')).toEqual([]);
     expect(callsOf(backend, 'map_cloud_rules')).toHaveLength(1);
@@ -4570,11 +4578,13 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     expect(row?.querySelector('.overridden')).toBeNull();
   });
 
-  it('supports batch mapping with mixed selection confirmation and edits mapping trigger', async () => {
+  it('supports batch mapping without extra confirmation and edits mapping trigger', async () => {
     const mounted = await mountCloud();
     const { backend, container } = mounted;
     // Map mock-cloud-1 first so batch has 1 already-mapped + 1 mappable + 1 invalid.
-    await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1'] });
+    await mounted.act(async () => {
+      await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1'] });
+    });
     await switchTo(mounted, '团队话术');
     await waitFor(mounted, () =>
       expect(cloudRow(container, 'tnh')?.querySelector('.cloud-status')?.textContent).toBe(
@@ -4586,10 +4596,9 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
       container.querySelector<HTMLInputElement>('input[aria-label="选择 tjs"]')?.click();
       container.querySelector<HTMLInputElement>('input[aria-label="选择 (DD[0-9"]')?.click();
     });
-    await clickIn(mounted, container.querySelector('.batch'), '映射到我的指令');
-    await clickIn(mounted, dialog(container, '映射到我的指令'), '继续映射');
+    await clickIn(mounted, container.querySelector('.batch'), '映射');
     await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(2));
-    expect(statusText(container)).toContain('已映射 1 条到我的指令，跳过 2 条');
+    expect(statusText(container)).toContain('已映射 1 条到我的指令，跳过 2 条不可映射');
 
     // Switch to 我的指令, edit mock-cloud-2 trigger to ;s2 (overrides personal ;s2) and group.
     await switchTo(mounted, '我的指令');
@@ -4621,7 +4630,6 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     await clickIn(mounted, container.querySelector('.batch'), '停用');
     await waitFor(mounted, () => expect(backend.cloudPrefs.mappings[1]?.enabled).toBe(false));
     await clickIn(mounted, container.querySelector('.batch'), '取消映射');
-    await clickIn(mounted, dialog(container, '取消所选 1 条团队映射？'), '取消映射');
     await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(1));
   });
 
@@ -4637,7 +4645,7 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
 
   const mapButton = (container: HTMLElement, abbreviation: string) =>
     [...(cloudRow(container, abbreviation)?.querySelectorAll('button') ?? [])].find(
-      (b) => b.textContent === '映射到我的指令' || b.textContent === '已映射',
+      (b) => b.textContent === '映射' || b.textContent === '取消映射',
     );
 
   it('never maps a refused action or text that reads this computer, whatever is clicked', async () => {
@@ -4684,7 +4692,9 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
   it('marks mapping as source_unavailable when cloud deletes source or unsubscribes', async () => {
     const mounted = await mountCloud();
     const { backend, container } = mounted;
-    await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1'] });
+    await mounted.act(async () => {
+      await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1'] });
+    });
     await switchTo(mounted, '我的指令');
     await waitFor(mounted, () =>
       expect(
@@ -4717,7 +4727,7 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     await switchTo(safe, '团队话术');
     const maps = () =>
       [...safe.container.querySelectorAll<HTMLButtonElement>('tbody button')].filter(
-        (b) => b.textContent === '映射到我的指令',
+        (b) => b.textContent === '映射',
       );
     await waitFor(safe, () => expect(maps().length).toBeGreaterThan(0));
     expect(maps().some((b) => !b.disabled)).toBe(true);
@@ -4786,7 +4796,7 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
           enabled: true,
           base_url: 'https://cs.example.com',
           key: 'secret-key',
-          auto_sync_minutes: 30,
+          auto_sync_minutes: 2,
         },
       },
     ]);
@@ -4822,10 +4832,168 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     await waitFor(mounted, () => expect(headerStatus(container)).toBe('引擎运行中'));
     await settle(mounted);
     expect(container.querySelector('.view-switch')).toBeNull();
+    expect(container.querySelector('.header-sync')).toBeNull();
     await showSettings(mounted);
     expect(container.textContent).not.toContain('团队话术同步');
   });
-});
+
+  it('omits .brand and places sync interval selector and 立即同步 before 设置 in the header', async () => {
+    const mounted = await mountCloud();
+    const { backend, container } = mounted;
+    const header = container.querySelector('header');
+    expect(header).not.toBeNull();
+    expect(container.querySelector('.brand')).toBeNull();
+
+    const intervalSelect = header?.querySelector<HTMLSelectElement>(
+      'select[aria-label="选择同步间隔"]',
+    );
+    const syncButton = header?.querySelector<HTMLButtonElement>('.header-sync-button');
+    const settingsButton = header?.querySelector<HTMLButtonElement>('.settings-toggle');
+    expect(intervalSelect).not.toBeNull();
+    expect(syncButton?.textContent).toBe('立即同步');
+    expect(settingsButton?.textContent).toContain('设置');
+    expect(intervalSelect?.value).toBe('2');
+    expect(
+      Boolean(
+        intervalSelect &&
+        syncButton &&
+        intervalSelect.compareDocumentPosition(syncButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+    expect(
+      Boolean(
+        syncButton &&
+        settingsButton &&
+        syncButton.compareDocumentPosition(settingsButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+
+    await mounted.act(() => {
+      if (!intervalSelect) throw new Error('missing interval select');
+      intervalSelect.value = '15';
+      intervalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(mounted, () => expect(intervalSelect?.value).toBe('15'));
+    expect(callsOf(backend, 'set_cloud_settings').map((c) => c.args)).toEqual([
+      {
+        settings: {
+          enabled: true,
+          base_url: 'https://cs.example.com',
+          auto_sync_minutes: 15,
+        },
+      },
+    ]);
+    expect(backend.cloudPrefs.key).toBe('mock-sync-key');
+
+    backend.publishCloud();
+    await mounted.act(() => {
+      syncButton?.click();
+    });
+    await waitFor(mounted, () => expect(statusText(container)).toBe('团队话术已同步 · v13'));
+    expect(callsOf(backend, 'sync_cloud_now').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('copies single and batch team phrases with a single save_config CAS write', async () => {
+    const mounted = await mountCloud({ rules: 2 });
+    const { backend, container } = mounted;
+    await switchTo(mounted, '团队话术');
+    const beforeRules = backend.active.rules.length;
+
+    // Single copy of tnh.
+    await clickIn(mounted, cloudRow(container, 'tnh') ?? null, '复制');
+    await waitFor(mounted, () => expect(backend.active.rules).toHaveLength(beforeRules + 1));
+    expect(statusText(container)).toBe('已将「tnh」复制到我的指令');
+
+    // Batch copy of tjs + (DD[0-9 (regex ineligible) -> single save_config CAS append.
+    const savesBefore = callsOf(backend, 'save_config').length;
+    await mounted.act(() => {
+      container.querySelector<HTMLInputElement>('input[aria-label="选择 tjs"]')?.click();
+      container.querySelector<HTMLInputElement>('input[aria-label="选择 (DD[0-9"]')?.click();
+    });
+    await clickIn(mounted, container.querySelector('.cloud-batch'), '复制');
+    await waitFor(mounted, () => expect(backend.active.rules).toHaveLength(beforeRules + 2));
+    expect(callsOf(backend, 'save_config').length).toBe(savesBefore + 1);
+    expect(statusText(container)).toContain('已复制 1 条团队话术到我的指令，跳过 1 条不可复制');
+  });
+
+  it('unmaps without confirmation in row tools and MappingEditor, while keeping personal delete confirmation', async () => {
+    const mounted = await mountCloud({ rules: 1 });
+    const { backend, container } = mounted;
+    await mounted.act(async () => {
+      await backend.handle('map_cloud_rules', { ids: ['mock-cloud-1', 'mock-cloud-2'] });
+    });
+    await waitFor(mounted, () =>
+      expect(container.querySelector('.view-switch button.active small')?.textContent).toBe('3'),
+    );
+
+    // Inline 取消映射 in 我的指令 -> immediate unmap, no confirmation dialog.
+    const tnhRow = [...container.querySelectorAll('tbody tr')].find(
+      (tr) => tr.querySelector('strong')?.textContent === 'tnh',
+    );
+    await clickIn(mounted, tnhRow ?? null, '取消映射');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(1));
+    expect(container.querySelector('dialog')).toBeNull();
+
+    // MappingEditor 取消映射 -> immediate unmap, no confirmation dialog.
+    const tjsRow = [...container.querySelectorAll('tbody tr')].find(
+      (tr) => tr.querySelector('strong')?.textContent === 'tjs',
+    );
+    await clickIn(mounted, tjsRow ?? null, '编辑');
+    const editor = container.querySelector('dialog[aria-label="编辑团队映射"]');
+    expect(editor).not.toBeNull();
+    await clickIn(mounted, editor, '取消映射');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(0));
+    expect(container.querySelector('dialog[aria-label="编辑团队映射"]')).toBeNull();
+
+    // Personal rule delete still shows confirmAction dialog.
+    const personalRow = [...container.querySelectorAll('tbody tr')].find(
+      (tr) => tr.querySelector('strong')?.textContent === ';s1',
+    );
+    await clickIn(mounted, personalRow ?? null, '删除');
+    expect(dialog(container, '删除指令“;s1”？')).not.toBeNull();
+    await clickIn(mounted, dialog(container, '删除指令“;s1”？'), '取消');
+  });
+
+  it('includes mapping-only groups in group tabs, matches 全部 badge to totalMineCount, and cleans unavailable mappings', async () => {
+    const mounted = await mountCloud({ rules: 1 });
+    const { backend, container } = mounted;
+    // mock-cloud-3 is in group '售后', which no personal rule has.
+    await mounted.act(async () => {
+      await backend.handle('map_cloud_rules', { ids: ['mock-cloud-3'] });
+    });
+    await waitFor(mounted, () =>
+      expect(
+        [...container.querySelectorAll('.group-tabs button')].some((b) =>
+          b.textContent.includes('售后'),
+        ),
+      ).toBe(true),
+    );
+    const allTab = [...container.querySelectorAll('.group-tabs button')].find((b) =>
+      b.textContent.startsWith('全部'),
+    );
+    expect(allTab?.querySelector('small')?.textContent).toBe('2');
+    const afterSalesTab = [
+      ...container.querySelectorAll<HTMLButtonElement>('.group-tabs button'),
+    ].find((b) => b.textContent.startsWith('售后'));
+    expect(afterSalesTab?.querySelector('small')?.textContent).toBe('1');
+    await mounted.act(() => {
+      afterSalesTab?.click();
+    });
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(container.querySelector('tbody tr strong')?.textContent).toBe('ttk');
+
+    // Make mock-cloud-3 unavailable on server -> 「清理失效映射 (1)」 button appears and unmaps without confirm.
+    backend.cloudServer.table.rules = backend.cloudServer.table.rules.filter(
+      (r) => r.id !== 'mock-cloud-3',
+    );
+    await mounted.act(async () => {
+      await backend.handle('sync_cloud_now');
+    });
+    await waitFor(mounted, () => expect(button(container, '清理失效映射 (1)')).toBeDefined());
+    await click(mounted, '清理失效映射 (1)');
+    await waitFor(mounted, () => expect(backend.cloudPrefs.mappings).toHaveLength(0));
+  });
+
   it('auto-opens UpdateTutorial when tutorial is due and supports manual reopen from settings', async () => {
     localStorage.removeItem('quicktext.tutorial.seen-version');
     const mounted = await mount({ tutorial: 'due' });
@@ -4907,3 +5075,82 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     expect(container.querySelector('.playground-popover')).toBeNull();
   });
 
+  it('auto-saves blacklist toggles from BlacklistPicker without dirtying clean settings', async () => {
+    const mounted = await mount({ platform: 'windows' });
+    const { backend, container } = mounted;
+    await waitFor(mounted, () => expect(container.querySelectorAll('tbody tr')).toHaveLength(3));
+    await showSettings(mounted);
+    await waitFor(mounted, () =>
+      expect(container.querySelectorAll('.blacklist-picker-item').length).toBeGreaterThan(0),
+    );
+
+    const codeRow = [...container.querySelectorAll('.blacklist-picker-item')].find((el) =>
+      el.textContent.includes('Code.exe'),
+    );
+    const checkbox = codeRow?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (!checkbox) throw new Error('missing Code.exe checkbox');
+
+    await mounted.act(() => {
+      checkbox.click();
+    });
+    await waitFor(mounted, () => expect(callsOf(backend, 'save_config')).toHaveLength(1));
+    expect(backend.active.globals.blacklist).toEqual(['Code.exe']);
+    expect(container.textContent).not.toContain('参数有未保存修改');
+    const lines = container.querySelector<HTMLTextAreaElement>('textarea[placeholder*="每行一个"]');
+    expect(lines?.value).toBe('Code.exe');
+
+    // Unchecking removes it immediately too.
+    const checkedCode = [...container.querySelectorAll('.blacklist-picker-item')].find((el) =>
+      el.textContent.includes('Code.exe'),
+    );
+    const uncheckBox = checkedCode?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (!uncheckBox) throw new Error('missing checked Code.exe checkbox');
+    await mounted.act(() => {
+      uncheckBox.click();
+    });
+    await waitFor(mounted, () => expect(callsOf(backend, 'save_config')).toHaveLength(2));
+    expect(backend.active.globals.blacklist).toEqual([]);
+    expect(lines?.value).toBe('');
+    expect(container.textContent).not.toContain('参数有未保存修改');
+  });
+
+  it('auto-saves blacklist toggles while preserving other unsaved settings edits in draft', async () => {
+    const mounted = await mount({ platform: 'windows' });
+    const { backend, container } = mounted;
+    await waitFor(mounted, () => expect(container.querySelectorAll('tbody tr')).toHaveLength(3));
+    await showSettings(mounted);
+    await waitFor(mounted, () =>
+      expect(container.querySelectorAll('.blacklist-picker-item').length).toBeGreaterThan(0),
+    );
+
+    const details = container.querySelector<HTMLDetailsElement>('details.advanced-settings');
+    if (details) details.open = true;
+    const sepInput = [...container.querySelectorAll<HTMLLabelElement>('.field')]
+      .find((f) => f.textContent.includes('词分隔符'))
+      ?.querySelector('input');
+    if (!sepInput) throw new Error('missing word_separators input');
+    const originalSep = backend.active.globals.word_separators;
+
+    await type(mounted, sepInput, ' \t,;');
+    expect(container.textContent).toContain('参数有未保存修改');
+
+    const notepadRow = [...container.querySelectorAll('.blacklist-picker-item')].find((el) =>
+      el.textContent.includes('notepad.exe'),
+    );
+    const checkbox = notepadRow?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (!checkbox) throw new Error('missing notepad.exe checkbox');
+
+    await mounted.act(() => {
+      checkbox.click();
+    });
+    await waitFor(mounted, () => expect(callsOf(backend, 'save_config')).toHaveLength(1));
+
+    // Only blacklist was saved; dirty word_separators stayed in draft.
+    expect(backend.active.globals.blacklist).toEqual(['notepad.exe']);
+    expect(backend.active.globals.word_separators).toBe(originalSep);
+    expect(sepInput.value).toBe(' \t,;');
+    expect(container.textContent).toContain('参数有未保存修改');
+    const lines = container.querySelector<HTMLTextAreaElement>('textarea[placeholder*="每行一个"]');
+    expect(lines?.value).toBe('notepad.exe');
+  });
+});
