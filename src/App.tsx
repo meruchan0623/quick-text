@@ -34,7 +34,9 @@ import { liveStatus } from './status';
 import { BannerStack, HistoryList } from './StatusArea';
 import UpdateSection, { AUTO_CHECK_DELAY_MS, updateAvailable, useUpdates } from './UpdateSection';
 import { LinesInput } from './LinesInput';
+import BlacklistPicker from './BlacklistPicker';
 import CandidateHintSection from './CandidateHintSection';
+import { toggleBlacklistEntry } from './lib/blacklist';
 import { isCandidateHint } from './lib/hint';
 import {
   countByGroup,
@@ -301,7 +303,12 @@ export default function App({
   const changePending = useRef(false);
   const [changing, setChanging] = useState(false);
   /** Publish once; delayed answers never replace a newer installed state or later input. */
-  const write = async (command: StoreWrite, args?: Record<string, unknown>, op?: Change) => {
+  const write = async (
+    command: StoreWrite,
+    args?: Record<string, unknown>,
+    op?: Change,
+    mergeLocalGlobals?: (local: Config['globals'], saved: Config['globals']) => Config['globals'],
+  ) => {
     if (changePending.current) throw new Error(SAVE_PENDING);
     if (reconciledSafeRef.current !== currentSafeMode()) throw new Error(SAFE_MODE_CHANGED);
     changePending.current = true;
@@ -327,8 +334,11 @@ export default function App({
       } else if ((editorRevision.current ?? -1) <= s.revision) {
         // Keep settings typed before an unrelated write or after this request. Their next
         // confirmation still compares against the revision this publication actually made.
-        const globals = editorConfig.current.globals;
-        const next = { ...completeConfig(s.active), globals };
+        const savedConfig = completeConfig(s.active);
+        const globals = mergeLocalGlobals
+          ? mergeLocalGlobals(editorConfig.current.globals, savedConfig.globals)
+          : editorConfig.current.globals;
+        const next = { ...savedConfig, globals };
         putConfig(next);
         editorRevision.current = s.revision;
         setSelected((current) => pruneSelection(current, next.rules));
@@ -669,7 +679,11 @@ export default function App({
   };
   // A list/rule change publishes against the editor's base revision while settings inputs
   // remain local until their own save. Import confirmation uses the preview's exact config.
-  const save = async (op?: Change, expectedRevision = editorRevision.current) => {
+  const save = async (
+    op?: Change,
+    expectedRevision = editorRevision.current,
+    mergeLocalGlobals?: (local: Config['globals'], saved: Config['globals']) => Config['globals'],
+  ) => {
     requireReady();
     const now = editorConfig.current;
     const base = op && shown.current ? { ...now, globals: shown.current.active.globals } : now;
@@ -678,8 +692,28 @@ export default function App({
       'save_config',
       { config: { ...next, revision: expectedRevision ?? next.revision } },
       op,
+      mergeLocalGlobals,
     );
   };
+  const toggleBlacklistApp = (id: string, checked: boolean) =>
+    run(
+      () =>
+        save(
+          (c) => ({
+            ...c,
+            globals: {
+              ...c.globals,
+              blacklist: toggleBlacklistEntry(c.globals.blacklist, id, checked),
+            },
+          }),
+          editorRevision.current,
+          (local, saved) => ({
+            ...local,
+            blacklist: saved.blacklist,
+          }),
+        ),
+      '已更新黑名单设置',
+    );
   const readable = config.rules.filter(isRule);
   const unreadable = unreadableEntries(config.rules);
   const mappingRows = cloudMappings(cloud.state);
@@ -1579,6 +1613,11 @@ export default function App({
                 </select>
               </Field>
             )}
+            <BlacklistPicker
+              blacklist={config.globals.blacklist}
+              disabled={!writable}
+              onToggle={toggleBlacklistApp}
+            />
             <Field label="黑名单程序">
               <LinesInput
                 rows={5}

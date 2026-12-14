@@ -2473,3 +2473,70 @@ pub fn hint_anchor() -> Option<(i32, i32)> {
 pub fn show_without_activation(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
     false
 }
+
+/// Lists running regular macOS GUI applications (excluding self and background helpers),
+/// normalized and sorted without window titles.
+pub fn running_apps() -> Vec<RunningApp> {
+    let self_pid = std::process::id() as i32;
+    let mut collected = Vec::new();
+    unsafe {
+        let _pool = Pool::new();
+        let workspace = msg!(class("NSWorkspace"), "sharedWorkspace" => Id);
+        if workspace.is_null() {
+            return Vec::new();
+        }
+        let apps = msg!(workspace, "runningApplications" => Id);
+        if apps.is_null() {
+            return Vec::new();
+        }
+        let count = msg!(apps, "count" => usize);
+        for index in 0..count {
+            let app = msg!(apps, "objectAtIndex:" => Id, index => usize);
+            if app.is_null() {
+                continue;
+            }
+            let activation_policy = msg!(app, "activationPolicy" => isize);
+            let terminated = msg!(app, "isTerminated" => u8) != 0;
+            let pid = msg!(app, "processIdentifier" => i32);
+            let bundle_id = string(msg!(app, "bundleIdentifier" => CF));
+            if !crate::running_apps::should_include_macos_app(
+                activation_policy,
+                terminated,
+                pid,
+                self_pid,
+                &bundle_id,
+            ) {
+                continue;
+            }
+            let name = string(msg!(app, "localizedName" => CF));
+            collected.push(RunningApp {
+                id: bundle_id,
+                name,
+                platform: "macos".into(),
+            });
+        }
+    }
+    crate::running_apps::normalize_running_apps(collected)
+}
+
+#[cfg(test)]
+mod running_apps_tests {
+    use super::running_apps;
+    use std::collections::HashSet;
+
+    #[test]
+    fn running_apps_returns_normalized_macos_entries() {
+        let apps = running_apps();
+        let mut seen = HashSet::new();
+        for app in apps {
+            assert_eq!(app.platform, "macos");
+            assert!(!app.id.trim().is_empty());
+            assert!(!app.name.trim().is_empty());
+            assert!(
+                seen.insert(app.id.to_ascii_lowercase()),
+                "duplicate bundle id: {}",
+                app.id
+            );
+        }
+    }
+}

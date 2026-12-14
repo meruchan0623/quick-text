@@ -43,7 +43,7 @@ mod trace_capture;
 pub use actions::{execute, preflight};
 pub use clipboard::clipboard_health;
 pub(crate) use clipboard::read_clipboard_text;
-pub use foreground::{cursor, foreground};
+pub use foreground::{cursor, foreground, running_apps};
 pub use input::{engine_ready, input_status, native_ready};
 pub use input::{input_health, reattach};
 pub use overlay::{hint_anchor, prepare_hidden_overlay, show_without_activation};

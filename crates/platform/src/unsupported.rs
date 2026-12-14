@@ -51,3 +51,7 @@ pub fn hint_anchor() -> Option<(i32, i32)> {
 pub fn show_without_activation(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
     false
 }
+
+pub fn running_apps() -> Vec<RunningApp> {
+    Vec::new()
+}

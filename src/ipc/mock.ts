@@ -45,6 +45,7 @@ import type {
   HistoryEntry,
   PauseReason,
   ReasonCode,
+  RunningApp,
   RuntimeSnapshot,
   SafeModeReason,
   StartupProblem,
@@ -498,6 +499,8 @@ export class MockBackend {
   recording = false;
   /** Team phrase sync settings (`app.cloud`). */
   cloudPrefs: MockCloudPrefs;
+  /** Running apps reported by `list_running_apps`. */
+  runningApps: RunningApp[];
   /** `cloud-phrases.json`: the table last downloaded, or null. */
   cloudCache: MockCloudTable | null;
   /** CloudState.status without the cached table's revision, updated_at and unreadable_count. */
@@ -536,6 +539,18 @@ export class MockBackend {
       update: options.update ?? 'available',
       updateDelayMs: options.updateDelayMs ?? 0,
     };
+    this.runningApps =
+      this.options.platform === 'macos'
+        ? [
+            { id: 'com.apple.Safari', name: 'Safari', platform: 'macos' },
+            { id: 'com.microsoft.VSCode', name: 'Visual Studio Code', platform: 'macos' },
+            { id: 'com.tencent.xinWeChat', name: 'WeChat', platform: 'macos' },
+          ]
+        : [
+            { id: 'notepad.exe', name: 'Notepad', platform: this.options.platform },
+            { id: 'Code.exe', name: 'Visual Studio Code', platform: this.options.platform },
+            { id: 'WeChat.exe', name: 'WeChat', platform: this.options.platform },
+          ];
     const subscribed = this.options.cloud !== 'off';
     const synced = new Date(Date.now() - 5 * 60_000).toISOString();
     this.cloudPrefs = {
@@ -849,6 +864,7 @@ export class MockBackend {
       process: 'notepad.exe',
       title: '示例窗口',
     }),
+    list_running_apps: () => clone(this.runningApps),
     choose_file: (args) => {
       if (this.options.dialog === 'cancel') return null;
       return args.kind === 'image'

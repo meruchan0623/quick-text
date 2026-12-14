@@ -324,3 +324,9 @@ export interface CloudState {
   rules: CloudRuleEntry[];
   mappings?: CloudMappingEntry[];
 }
+
+export interface RunningApp {
+  id: string;
+  name: string;
+  platform: string;
+}

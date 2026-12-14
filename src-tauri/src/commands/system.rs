@@ -9,6 +9,12 @@ pub fn get_cursor() -> serde_json::Value {
     quicker_platform::cursor()
 }
 #[tauri::command]
+pub async fn list_running_apps() -> Result<Vec<quicker_platform::RunningApp>, CommandError> {
+    tauri::async_runtime::spawn_blocking(quicker_platform::running_apps)
+        .await
+        .map_err(CommandError::task_failed)
+}
+#[tauri::command]
 pub async fn capture_selection(app: tauri::AppHandle) -> Result<serde_json::Value, CommandError> {
     let w = app.get_webview_window("main");
     if let Some(w) = &w {

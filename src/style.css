@@ -2333,3 +2333,76 @@ td .cloud-problem {
   font-size: 12px;
   margin: 0 0 12px;
 }
+/* 黑名单运行中程序选择器 (src/BlacklistPicker.tsx). */
+.blacklist-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+.blacklist-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.blacklist-picker-refresh {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+.blacklist-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.blacklist-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.3;
+}
+.blacklist-picker-item:hover {
+  background: var(--surface-alt);
+}
+.blacklist-picker-item input[type='checkbox'] {
+  flex: 0 0 auto;
+  margin: 0;
+}
+.blacklist-picker-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.blacklist-picker-id {
+  flex: 0 1 auto;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+.blacklist-picker-empty {
+  margin: 0;
+  font-size: 12px;
+}
+.blacklist-picker-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}

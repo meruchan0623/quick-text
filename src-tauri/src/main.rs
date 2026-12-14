@@ -189,6 +189,7 @@ fn main() {
             commands::system::capture_selection,
             commands::system::exit_app,
             commands::system::request_permissions,
+            commands::system::list_running_apps,
             commands::diagnostics::set_log_level,
             commands::diagnostics::export_diagnostics,
             commands::diagnostics::open_log_dir,

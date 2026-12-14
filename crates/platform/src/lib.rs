@@ -47,6 +47,13 @@ mod acceptance_mode_tests {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunningApp {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+}
+
 #[derive(Clone, Serialize, PartialEq)]
 pub struct Foreground {
     pub platform: String,
@@ -110,6 +117,7 @@ pub mod health;
 pub mod hint;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+mod running_apps;
 pub mod traits;
 #[cfg(windows)]
 mod windows;
