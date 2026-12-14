@@ -59,6 +59,7 @@ import {
   cloudRuleName,
   mappingSearchText,
   overridingPhrases,
+  planCloudCopy,
   planCloudMapping,
   type CloudMappingRow,
   type CloudRow,
@@ -720,6 +721,9 @@ export default function App({
   const readable = config.rules.filter(isRule);
   const unreadable = unreadableEntries(config.rules);
   const mappingRows = cloudMappings(cloud.state);
+  const unavailableCloudIds = mappingRows
+    .filter((row) => row.entry.source_unavailable)
+    .map((row) => row.entry.cloud_id);
   const editingMappingRow =
     editingMappingId === null
       ? null
@@ -815,17 +819,6 @@ export default function App({
       return false;
     }
     const skipped = plan.alreadyMapped.length + plan.ineligible.length;
-    if (inputRows.length > 1 && skipped > 0) {
-      const parts: string[] = [];
-      if (plan.alreadyMapped.length > 0) parts.push(`${plan.alreadyMapped.length} 条已映射`);
-      if (plan.ineligible.length > 0) parts.push(`${plan.ineligible.length} 条无法映射`);
-      const ok = await confirmAction({
-        title: `映射到我的指令`,
-        detail: `已选 ${inputRows.length} 条：可新增映射 ${plan.toMap.length} 条，跳过 ${parts.join('、')}，是否继续？`,
-        confirm: '继续映射',
-      });
-      if (!ok) return false;
-    }
     let ok = false;
     await cloudRun(async () => {
       await cloudSyncer.mapRules(plan.toMap.map((r) => r.entry.id));
@@ -844,11 +837,29 @@ export default function App({
     });
     return ok;
   };
-  const unmapPhrases = (ids: string[]) =>
-    cloudRun(async () => {
+  const unmapPhrases = async (ids: string[]): Promise<boolean> => {
+    if (ids.length === 0) return false;
+    return cloudRun(async () => {
       await cloudSyncer.unmapRules(ids);
       setMessage(ids.length === 1 ? '已取消团队话术映射' : `已取消 ${ids.length} 条团队话术映射`);
     });
+  };
+  const copyPhrases = async (inputRows: CloudRow[]): Promise<boolean> => {
+    const plan = planCloudCopy(inputRows, platform);
+    if (plan.toCopy.length === 0) {
+      if (plan.ineligible.length > 0) setError(plan.ineligible[0].reason);
+      return false;
+    }
+    const copies = plan.toCopy.map((c) => c.rule);
+    const skipped = plan.ineligible.length;
+    const summary =
+      skipped > 0
+        ? `已复制 ${copies.length} 条团队话术到我的指令，跳过 ${skipped} 条不可复制`
+        : copies.length === 1
+          ? `已将「${copies[0].match.value}」复制到我的指令`
+          : `已复制 ${copies.length} 条团队话术到我的指令`;
+    return run(() => save((c) => ({ ...c, rules: [...c.rules, ...copies] })), summary);
+  };
   const saveMapping = async (mapping: CloudMapping) => {
     setError('');
     await cloudSyncer.updateMapping(mapping);
@@ -1180,7 +1191,10 @@ export default function App({
             terminators={config.globals.terminators}
             ruleName={(id) => ruleNames.get(id) ?? id}
             canMap={cloud.status === 'ready'}
+            canCopy={writable}
             onMap={(selectedRows) => mapPhrases(selectedRows)}
+            onUnmap={(ids) => unmapPhrases(ids)}
+            onCopy={(selectedRows) => copyPhrases(selectedRows)}
             onSync={() => void syncPhrases()}
             onSetDisabled={(ids, disabled) => void disablePhrases(ids, disabled)}
             onRetry={() => void cloudSyncer.refresh()}
@@ -1331,18 +1345,19 @@ export default function App({
                   onClick={async () => {
                     const onlyMappings =
                       selectedPersonalIds.length === 0 && selectedMappingIds.length > 0;
-                    const detail = onlyMappings
-                      ? '仅从「我的指令」移除映射，不会影响团队话术本身。'
-                      : selectedMappingIds.length > 0
+                    if (onlyMappings) {
+                      void unmapPhrases(selectedMappingIds);
+                      return;
+                    }
+                    const detail =
+                      selectedMappingIds.length > 0
                         ? `将删除 ${selectedPersonalIds.length} 条个人指令并取消 ${selectedMappingIds.length} 条团队映射（不影响云端团队话术）。`
                         : '确认后立即生效。';
                     if (
                       await confirmAction({
-                        title: onlyMappings
-                          ? `取消所选 ${selectedMappingIds.length} 条团队映射？`
-                          : `删除所选 ${effectiveSelected.length} 条指令？`,
+                        title: `删除所选 ${effectiveSelected.length} 条指令？`,
                         detail,
-                        confirm: onlyMappings ? '取消映射' : '删除',
+                        confirm: '删除',
                       })
                     ) {
                       if (selectedPersonalIds.length > 0) {
@@ -1359,6 +1374,16 @@ export default function App({
                     ? '取消映射'
                     : '删除'}
                 </button>
+                {unavailableCloudIds.length > 0 && (
+                  <button
+                    disabled={cloud.pending !== null}
+                    onClick={() => {
+                      void unmapPhrases(unavailableCloudIds);
+                    }}
+                  >
+                    清理失效映射 ({unavailableCloudIds.length})
+                  </button>
+                )}
               </div>
             </div>
             <div className="table-wrap">
@@ -1476,15 +1501,8 @@ export default function App({
                             <button
                               className="danger"
                               disabled={cloud.pending !== null}
-                              onClick={async () => {
-                                if (
-                                  await confirmAction({
-                                    title: `取消映射「${m.match_value}」？`,
-                                    detail: '仅从「我的指令」移除映射，不会影响团队话术本身。',
-                                    confirm: '取消映射',
-                                  })
-                                )
-                                  void unmapPhrases([m.cloud_id]);
+                              onClick={() => {
+                                void unmapPhrases([m.cloud_id]);
                               }}
                             >
                               取消映射
@@ -2134,16 +2152,8 @@ export default function App({
           }
           onSave={saveMapping}
           onUnmap={async (cloudId) => {
-            if (
-              await confirmAction({
-                title: `取消映射「${editingMappingRow.entry.mapping.match_value}」？`,
-                detail: '仅从「我的指令」移除映射，不会影响团队话术本身。',
-                confirm: '取消映射',
-              })
-            ) {
-              await unmapPhrases([cloudId]);
-              setEditingMappingId(null);
-            }
+            await unmapPhrases([cloudId]);
+            setEditingMappingId(null);
           }}
           onClose={() => setEditingMappingId(null)}
         />

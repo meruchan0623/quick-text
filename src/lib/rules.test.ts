@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { withoutKey } from './list';
 import {
   DEFAULT_GROUP,
+  addGroupCounts,
   completeRules,
   countByGroup,
   diagnosticField,
@@ -54,6 +55,16 @@ describe('groupKey / countByGroup', () => {
     expect([...counts]).toEqual([
       ['工作', 1],
       ['默认', 3],
+    ]);
+  });
+
+  it('merges mapping groups via addGroupCounts without mutating unrelated counts', () => {
+    const counts = countByGroup([rule('a', '工作')]);
+    addGroupCounts(counts, ['售后', '', '工作']);
+    expect([...counts]).toEqual([
+      ['工作', 2],
+      ['售后', 1],
+      ['默认', 1],
     ]);
   });
 });

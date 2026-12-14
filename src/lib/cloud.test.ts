@@ -13,6 +13,8 @@ import {
   cloudStatusNames,
   overriddenIds,
   overridingPhrases,
+  phraseCopy,
+  planCloudCopy,
   planCloudMapping,
   syncTime,
   triggerText,
@@ -71,6 +73,7 @@ describe('labels', () => {
   it('offers the §2 intervals in words', () => {
     expect(AUTO_SYNC_MINUTES.map(autoSyncLabel)).toEqual([
       '仅手动同步',
+      '每 2 分钟',
       '每 15 分钟',
       '每 30 分钟',
       '每 1 小时',
@@ -346,5 +349,133 @@ describe('canMapPhrase and planCloudMapping (「映射到我的指令」)', () =
     expect(
       validateMappingDraft({ ...base, terminator: { keys: [], consume: true } })[0]?.message,
     ).toContain('触发键');
+  });
+});
+
+describe('phraseCopy / planCloudCopy', () => {
+  const row = (
+    r: ReadableRule | null,
+    status: CloudRuleEntry['status'] = 'active',
+    id = 'c1',
+    extra: Partial<CloudRuleEntry> = {},
+  ): { entry: CloudRuleEntry; rule: ReadableRule | null } => ({
+    entry: { id, rule: r, status, disabled_local: false, ...extra },
+    rule: r,
+  });
+
+  it('rebuilds text, image, html and variable-free inline send_keys into fresh personal rules', () => {
+    const textRow = row({
+      ...rule('x', 't1'),
+      group: '客服',
+      description: '问候',
+      ignore_case: true,
+      terminator: { keys: ['space', 'unknown_key', 'semicolon', 'space'], consume: false },
+      action: {
+        type: 'text',
+        method: 'paste',
+        source: { type: 'inline', value: '你好' },
+        extraKey: 1,
+      },
+    });
+    const textCopy = phraseCopy(textRow, 'windows');
+    expect(textCopy.reason).toBeNull();
+    expect(textCopy.rule?.id).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(textCopy.rule?.terminator).toEqual({ keys: ['space', 'semicolon'], consume: false });
+    expect(textCopy.rule?.action).toEqual({
+      type: 'text',
+      method: 'paste',
+      source: { type: 'inline', value: '你好' },
+    });
+
+    const asset = `${'b'.repeat(64)}.png`;
+    const imageCopy = phraseCopy(
+      row({ ...rule('x', 't2'), action: { type: 'image', asset, name: '图.png', extra: 1 } }),
+    );
+    expect(imageCopy.rule?.action).toEqual({ type: 'image', asset, name: '图.png' });
+
+    const htmlCopy = phraseCopy(
+      row({
+        ...rule('x', 't3'),
+        action: { type: 'html', html: '<b>hi</b>', plain_text: 'hi', extra: 1 },
+      }),
+    );
+    expect(htmlCopy.rule?.action).toEqual({ type: 'html', html: '<b>hi</b>', plain_text: 'hi' });
+
+    const keysCopy = phraseCopy(
+      row({
+        ...rule('x', 't4'),
+        action: {
+          type: 'send_keys',
+          source: { type: 'inline', value: 'abc{ENTER}' },
+          syntax_variables: [],
+        },
+      }),
+    );
+    expect(keysCopy.rule?.action).toEqual({
+      type: 'send_keys',
+      source: { type: 'inline', value: 'abc{ENTER}' },
+      syntax_variables: [],
+    });
+  });
+
+  it('rejects unsupported actions, syntax_variables, local placeholders, >20000 chars and invalid rows', () => {
+    expect(phraseCopy(row(null)).reason).toMatch(/无法读取/);
+    expect(phraseCopy(row(rule('x', 'a'), 'invalid')).reason).toMatch(/无法使用/);
+    expect(
+      phraseCopy(row({ ...rule('x', 'a'), match: { kind: 'regex', value: 'a+' } })).reason,
+    ).toMatch(/正则/);
+    expect(
+      phraseCopy(
+        row({
+          ...rule('x', 'a'),
+          action: {
+            type: 'send_keys',
+            source: { type: 'inline', value: '{name}' },
+            syntax_variables: ['name'],
+          },
+        }),
+      ).reason,
+    ).toMatch(/语法变量/);
+    expect(
+      phraseCopy(
+        row({
+          ...rule('x', 'a'),
+          action: {
+            type: 'text',
+            method: 'paste',
+            source: { type: 'inline', value: '{cliptext}' },
+          },
+        }),
+      ).reason,
+    ).toMatch(/\{cliptext\}/);
+    expect(
+      phraseCopy(
+        row({
+          ...rule('x', 'a'),
+          action: {
+            type: 'text',
+            method: 'paste',
+            source: { type: 'inline', value: 'x'.repeat(20_001) },
+          },
+        }),
+      ).reason,
+    ).toMatch(/20000/);
+    expect(
+      phraseCopy(
+        row({ ...rule('x', 'a'), action: { type: 'open', target: 'https://example.com' } }),
+      ).reason,
+    ).toMatch(/不支持复制为本地副本/);
+  });
+
+  it('plans batch copy with deduplication and ineligible filtering', () => {
+    const ok = row(rule('c1', 't1'), 'mapped', 'c1', { mapped: true });
+    const bad = row(
+      { ...rule('c2', 't2'), action: { type: 'hotkey', keys: 'Ctrl+A' } },
+      'active',
+      'c2',
+    );
+    const plan = planCloudCopy([ok, ok, bad], 'windows');
+    expect(plan.toCopy.map((c) => c.row.entry.id)).toEqual(['c1']);
+    expect(plan.ineligible.map((i) => i.row.entry.id)).toEqual(['c2']);
   });
 });

@@ -92,7 +92,10 @@ function phrases(view: CloudView, overrides: Partial<Parameters<typeof CloudPhra
     terminators: ['space', 'semicolon'],
     ruleName: (id: string) => (id === 'mock-rule-2' ? ';s2' : id),
     canMap: true,
+    canCopy: true,
     onMap: vi.fn<(rows: CloudRow[]) => Promise<boolean> | boolean>(() => true),
+    onUnmap: vi.fn<(cloudIds: string[]) => Promise<boolean> | boolean>(() => true),
+    onCopy: vi.fn<(rows: CloudRow[]) => Promise<boolean> | boolean>(() => true),
     onSync: vi.fn<() => void>(),
     onSetDisabled: vi.fn<(ids: string[], disabled: boolean) => void>(),
     onRetry: vi.fn<() => void>(),
@@ -240,7 +243,7 @@ describe('团队话术 list', () => {
     ])
       expect(text).toContain(part);
     expect(detail?.querySelectorAll('input, textarea, select')).toHaveLength(0);
-    click(button(detail ?? host, '映射到我的指令'));
+    click(button(detail ?? host, '映射'));
     expect(vi.mocked(props.onMap).mock.lastCall?.[0][0]?.entry.id).toBe('mock-cloud-3');
     expect(host.querySelector('dialog[aria-label="查看团队话术"]')).toBeNull();
   });
@@ -283,7 +286,8 @@ describe('团队话术 list', () => {
       expect(detail?.querySelector('pre')?.textContent).toBe('二维码.png');
       expect(calls[0]?.args).toEqual({ asset });
       expect(detail?.querySelector('img.image-preview')?.getAttribute('src')).toMatch(/^data:/);
-      expect(button(detail ?? host, '映射到我的指令')?.disabled).toBe(false);
+      expect(button(detail ?? host, '映射')?.disabled).toBe(false);
+      expect(button(detail ?? host, '复制')?.disabled).toBe(false);
     });
 
     it('says so when the picture cannot be shown', async () => {
@@ -325,14 +329,15 @@ describe('团队话术 list', () => {
     const { host, props } = phrases(ready(state));
     const mapBtn = (abbreviation: string) =>
       [...(rowOf(host, abbreviation)?.querySelectorAll('button') ?? [])].find(
-        (b) => b.textContent === '映射到我的指令' || b.textContent === '已映射',
+        (b) => b.textContent === '映射' || b.textContent === '取消映射',
       );
     expect(mapBtn('tnh')?.disabled).toBe(false);
     // Disabled by the table or on this computer, or open action: all mappable.
     for (const ok of ['tjh', 'tfh', ';s2', 'tbz']) expect(mapBtn(ok)?.disabled, ok).toBe(false);
-    // Already mapped row shows 已映射 and disables local-disable checkbox.
-    expect(mapBtn('tjs')?.textContent).toBe('已映射');
-    expect(mapBtn('tjs')?.disabled).toBe(true);
+    // Already mapped row switches to 取消映射 (.danger, clickable) and disables local-disable checkbox.
+    expect(mapBtn('tjs')?.textContent).toBe('取消映射');
+    expect(mapBtn('tjs')?.classList.contains('danger')).toBe(true);
+    expect(mapBtn('tjs')?.disabled).toBe(false);
     expect(
       rowOf(host, 'tjs')?.querySelector<HTMLInputElement>('input[aria-label="本机停用 tjs"]')
         ?.disabled,
@@ -350,30 +355,79 @@ describe('团队话术 list', () => {
     click(rowOf(host, 'tclip')?.querySelector('.row-tools button'));
     const detail = host.querySelector('dialog[aria-label="查看团队话术"]');
     expect(detail?.querySelector('.modal-footer span')?.textContent).toMatch(/^不能映射：正文含/);
-    expect(button(detail ?? host, '映射到我的指令')?.disabled).toBe(true);
+    expect(button(detail ?? host, '映射')?.disabled).toBe(true);
+    expect(button(detail ?? host, '复制')?.disabled).toBe(true);
     expect(props.onMap).not.toHaveBeenCalled();
 
-    // Batch map button in toolbar.
+    // Batch map, unmap and copy buttons in toolbar.
     click(button(detail ?? host, '关闭'));
-    const batchBtn = button(host, '映射到我的指令');
-    expect(batchBtn?.disabled).toBe(true);
+    const batchBar = host.querySelector('.cloud-batch');
+    const batchMapBtn = button(batchBar ?? host, '映射');
+    const batchUnmapBtn = button(batchBar ?? host, '取消映射');
+    const batchCopyBtn = button(batchBar ?? host, '复制');
+    expect(batchMapBtn?.disabled).toBe(true);
+    expect(batchUnmapBtn?.disabled).toBe(true);
+    expect(batchCopyBtn?.disabled).toBe(true);
     click(host.querySelector('input[aria-label="选择 tnh"]'));
     click(host.querySelector('input[aria-label="选择 tbz"]'));
-    expect(batchBtn?.disabled).toBe(false);
-    click(batchBtn);
-    expect(vi.mocked(props.onMap).mock.lastCall?.[0].map((r) => r.entry.id)).toEqual([
+    click(host.querySelector('input[aria-label="选择 tjs"]'));
+    expect(batchMapBtn?.disabled).toBe(false);
+    expect(batchUnmapBtn?.disabled).toBe(false);
+    expect(batchCopyBtn?.disabled).toBe(false);
+    await act(async () => {
+      batchCopyBtn?.click();
+      await Promise.resolve();
+    });
+    expect(vi.mocked(props.onCopy).mock.lastCall?.[0].map((r) => r.entry.id)).toEqual([
       'mock-cloud-1',
+      'mock-cloud-2',
       'mock-cloud-8',
     ]);
+    click(host.querySelector('input[aria-label="选择 tnh"]'));
+    click(host.querySelector('input[aria-label="选择 tjs"]'));
+    await act(async () => {
+      batchMapBtn?.click();
+      await Promise.resolve();
+    });
+    expect(vi.mocked(props.onMap).mock.lastCall?.[0].map((r) => r.entry.id)).toEqual([
+      'mock-cloud-1',
+      'mock-cloud-2',
+      'mock-cloud-8',
+    ]);
+    await act(async () => {
+      batchUnmapBtn?.click();
+      await Promise.resolve();
+    });
+    expect(vi.mocked(props.onUnmap).mock.lastCall?.[0]).toEqual(['mock-cloud-2']);
   });
 
   it('disables mapping when canMap is false', async () => {
     const { host } = phrases(ready(await cloudState()), { canMap: false });
-    const maps = [...host.querySelectorAll('button')].filter(
-      (b) => b.textContent === '映射到我的指令',
-    );
+    const maps = [...host.querySelectorAll('button')].filter((b) => b.textContent === '映射');
     expect(maps.length).toBeGreaterThan(0);
     expect(maps.every((b) => b.disabled)).toBe(true);
+  });
+
+  it('supports single-row copy and unmap from row tools and detail modal', async () => {
+    const backend = new MockBackend({ rules: 3, cloud: 'sample' });
+    await backend.handle('map_cloud_rules', { ids: ['mock-cloud-2'] });
+    const state = (await backend.handle('get_cloud_state')) as CloudState;
+    const { host, props } = phrases(ready(state));
+
+    // Inline 复制 on tnh and 取消映射 on tjs.
+    click(button(rowOf(host, 'tnh') ?? host, '复制'));
+    expect(vi.mocked(props.onCopy).mock.lastCall?.[0].map((r) => r.entry.id)).toEqual([
+      'mock-cloud-1',
+    ]);
+    click(button(rowOf(host, 'tjs') ?? host, '取消映射'));
+    expect(vi.mocked(props.onUnmap).mock.lastCall?.[0]).toEqual(['mock-cloud-2']);
+
+    // Open detail modal on tjs and click 复制 / 取消映射.
+    click(rowOf(host, 'tjs')?.querySelector('.row-tools button'));
+    const detail = host.querySelector('dialog[aria-label="查看团队话术"]');
+    expect(detail).not.toBeNull();
+    click(button(detail ?? host, '取消映射'));
+    expect(vi.mocked(props.onUnmap).mock.calls).toHaveLength(2);
   });
 
   it('explains a failed sync by its code and keeps the cached list', async () => {
@@ -433,6 +487,7 @@ describe('团队话术同步 settings', () => {
     const interval = host.querySelector('select');
     expect([...(interval?.options ?? [])].map((o) => o.textContent)).toEqual([
       '仅手动同步',
+      '每 2 分钟',
       '每 15 分钟',
       '每 30 分钟',
       '每 1 小时',
@@ -445,7 +500,7 @@ describe('团队话术同步 settings', () => {
     expect(onSave).toHaveBeenLastCalledWith({
       enabled: true,
       base_url: 'https://cs.example.com',
-      auto_sync_minutes: 30,
+      auto_sync_minutes: 2,
     });
     expect(onSync).toHaveBeenCalledTimes(1);
     expect(host.querySelector('[role="status"]')?.textContent).toBe('已保存并同步，团队话术 v12。');

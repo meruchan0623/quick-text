@@ -20,6 +20,18 @@ export function countByGroup(rules: readonly unknown[]): Map<string, number> {
   return counts;
 }
 
+/** Merge additional group names (e.g. team phrase mappings) into an existing group count map. */
+export function addGroupCounts(
+  counts: Map<string, number>,
+  groups: Iterable<unknown>,
+): Map<string, number> {
+  for (const group of groups) {
+    const key = groupKey(group);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /**
  * Drop selected ids whose rule no longer exists; returns the same array when nothing changed.
  * Only readable rules count: an unreadable entry cannot be selected.

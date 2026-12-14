@@ -7,7 +7,7 @@ import type {
   CloudRuleEntry,
   CloudState,
 } from '../ipc/types';
-import { actionLabel } from '../model';
+import { actionLabel, keys as VALID_TERMINATOR_KEYS, newRule, type Rule } from '../model';
 import {
   completeRules,
   groupKey,
@@ -373,4 +373,133 @@ export function validateMappingDraft(
     });
   }
   return errors;
+}
+
+// ---- 「复制到我的指令」 ----
+
+export type PhraseCopyCheck = { rule: Rule; reason: null } | { rule: null; reason: string };
+
+const refuseCopy = (reason: string): PhraseCopyCheck => ({ rule: null, reason });
+const VALID_TERMINATOR_KEY_SET = new Set<string>(VALID_TERMINATOR_KEYS);
+
+function checkCopyText(value: string): string | null {
+  if (Array.from(value).length > CLOUD_MAX_BODY_CHARS) {
+    return `正文超过 ${CLOUD_MAX_BODY_CHARS} 个字符。`;
+  }
+  if (LOCAL_INPUT_PLACEHOLDERS.some((p) => value.includes(p))) {
+    return '正文含 {cliptext}、{selection} 或 {param:…}，不能复制为固定话术。';
+  }
+  return null;
+}
+
+function rebuildCopyAction(action: ReadableRule['action']): Record<string, unknown> | string {
+  const a: Record<string, unknown> = isRecord(action) ? action : {};
+  const type = typeof a.type === 'string' ? a.type : '';
+  if (type === 'text') {
+    const method = a.method === 'paste' || a.method === 'keys' ? a.method : null;
+    const source = isRecord(a.source) ? a.source : {};
+    if (method === null || source.type !== 'inline' || typeof source.value !== 'string') {
+      return '这条团队话术只能使用自带文本，不能读取本机文件或变量。';
+    }
+    const problem = checkCopyText(source.value);
+    if (problem !== null) return problem;
+    return { type: 'text', method, source: { type: 'inline', value: source.value } };
+  }
+  if (type === 'image') {
+    if (!isImageAsset(a.asset)) return '图片资源名无效。';
+    return { type: 'image', asset: a.asset, name: str(a.name) };
+  }
+  if (type === 'html') {
+    if (typeof a.html !== 'string' || typeof a.plain_text !== 'string') {
+      return '这条带格式话术内容不完整，不能复制。';
+    }
+    const htmlProblem = checkCopyText(a.html) ?? checkCopyText(a.plain_text);
+    if (htmlProblem !== null) return htmlProblem;
+    return { type: 'html', html: a.html, plain_text: a.plain_text };
+  }
+  if (type === 'send_keys') {
+    const source = isRecord(a.source) ? a.source : {};
+    if (source.type !== 'inline' || typeof source.value !== 'string') {
+      return '这条按键组合话术只能使用自带内容，不能读取本机文件。';
+    }
+    if (Array.isArray(a.syntax_variables) && a.syntax_variables.length > 0) {
+      return '含语法变量的按键组合暂不支持复制为本地副本，请使用「映射」。';
+    }
+    const problem = checkCopyText(source.value);
+    if (problem !== null) return problem;
+    return {
+      type: 'send_keys',
+      source: { type: 'inline', value: source.value },
+      syntax_variables: [],
+    };
+  }
+  return `「${actionLabel(action)}」不支持复制为本地副本，请使用「映射」。`;
+}
+
+/**
+ * Validates and rebuilds a team phrase as a standalone personal `Rule` copy (with a fresh UUID),
+ * or returns a Chinese reason why it cannot be copied.
+ */
+export function phraseCopy(row: CloudRow, platform?: string): PhraseCopyCheck {
+  const { entry, rule } = row;
+  if (rule === null) return refuseCopy('当前版本无法读取这条团队话术，不能复制。');
+  if (entry.status === 'invalid') {
+    return refuseCopy(entry.problem || '这条团队话术无法使用，不能复制。');
+  }
+  if (entry.map_problem) return refuseCopy(entry.map_problem);
+  if (rule.match.kind !== 'literal') return refuseCopy('团队话术只支持普通缩写，不支持正则。');
+  if (rule.match.value === '') return refuseCopy('这条团队话术没有缩写，不能复制。');
+  if (Array.from(rule.match.value).length > CLOUD_MAX_TRIGGER_CHARS) {
+    return refuseCopy(`缩写超过 ${CLOUD_MAX_TRIGGER_CHARS} 个字符。`);
+  }
+  const action = rebuildCopyAction(rule.action);
+  if (typeof action === 'string') return refuseCopy(action);
+
+  const terminatorKeys = [...new Set(rule.terminator?.keys ?? [])].filter((k) =>
+    VALID_TERMINATOR_KEY_SET.has(k),
+  );
+  const base = newRule(platform);
+  return {
+    rule: {
+      ...base,
+      group: rule.group,
+      description: rule.description,
+      ignore_case: rule.ignore_case,
+      match: { kind: 'literal', value: rule.match.value },
+      trigger_mode: rule.trigger_mode,
+      terminator:
+        rule.trigger_mode === 'terminator' && rule.terminator && terminatorKeys.length > 0
+          ? { keys: terminatorKeys, consume: rule.terminator.consume }
+          : null,
+      action,
+    },
+    reason: null,
+  };
+}
+
+export interface CopyPlan {
+  toCopy: Array<{ row: CloudRow; rule: Rule }>;
+  ineligible: Array<{ row: CloudRow; reason: string }>;
+}
+
+/**
+ * Classifies selected team phrases into copyable standalone rules and ineligible rows (with
+ * Chinese reasons), deduplicated by `entry.id`.
+ */
+export function planCloudCopy(rows: readonly CloudRow[], platform?: string): CopyPlan {
+  const seen = new Set<string>();
+  const toCopy: Array<{ row: CloudRow; rule: Rule }> = [];
+  const ineligible: Array<{ row: CloudRow; reason: string }> = [];
+  for (const row of rows) {
+    const id = row.entry.id;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const check = phraseCopy(row, platform);
+    if (check.rule !== null) {
+      toCopy.push({ row, rule: check.rule });
+    } else {
+      ineligible.push({ row, reason: check.reason });
+    }
+  }
+  return { toCopy, ineligible };
 }
