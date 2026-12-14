@@ -23,7 +23,7 @@ use tauri::{Manager, State};
 
 #[tauri::command]
 pub fn load_state(store: State<Managed>) -> Result<AppState, CommandError> {
-    Ok(store.lock().state())
+    Ok(crate::app_state::state_snapshot(&store))
 }
 /// Every problem found at startup (the `startup-problem` events in full).
 #[tauri::command]
@@ -38,9 +38,10 @@ pub fn startup_problems(store: State<Managed>) -> Vec<StartupProblem> {
 /// clears MANUAL and stays paused until the recording stops.
 #[tauri::command]
 pub fn set_paused(paused: bool, store: State<Managed>) -> Result<AppState, CommandError> {
-    let s = store.lock();
-    s.set_manual_pause(paused, quicker_platform::engine_ready)?;
-    Ok(s.state())
+    store
+        .lock()
+        .set_manual_pause(paused, quicker_platform::engine_ready)?;
+    Ok(crate::app_state::state_snapshot(&store))
 }
 #[tauri::command]
 pub fn cancel_execution(store: State<Managed>) -> bool {

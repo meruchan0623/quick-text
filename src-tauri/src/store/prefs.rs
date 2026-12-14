@@ -505,8 +505,12 @@ fn invalid(field: &'static str, found: &Value, problem: &'static str) {
 /// the platform only after that lock is released: `set_lease_options` takes
 /// the platform's own lock, and nothing is taken while [`PREFS_FILE`] is
 /// held.
+pub fn apply_clipboard_options(clipboard: &ClipboardPrefs) {
+    set_lease_options(clipboard.lease_options());
+}
+
 pub fn apply_clipboard_prefs(dir: &Path) {
-    set_lease_options(clipboard_prefs_then(dir, || {}).lease_options());
+    apply_clipboard_options(&clipboard_prefs_then(dir, || {}));
 }
 
 /// `app.clipboard` as [`apply_clipboard_prefs`] reads it, through

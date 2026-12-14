@@ -29,7 +29,7 @@ use meta::MetaHandle;
 use quicker_domain::*;
 use quicker_platform::{health::PauseReasons, runtime::Runtime, Shared};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -66,6 +66,8 @@ pub struct Store {
     previous_unresolved: Vec<MigrationItem>,
     pub pending_import: Option<(Config, Vec<MigrationItem>)>,
     pending_import_token: Option<String>,
+    pending_import_assets: BTreeMap<String, Vec<u8>>,
+    app_prefs: prefs::AppPrefs,
     safe_mode: Option<SafeModeReason>,
     startup_problems: Vec<StartupProblem>,
     /// Corrupt files the load left in place until the pre-0.4 backup holds
@@ -141,6 +143,12 @@ fn import_leaves_safe_mode(reason: SafeModeReason) -> bool {
 impl Store {
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+    pub fn app_prefs(&self) -> &prefs::AppPrefs {
+        &self.app_prefs
+    }
+    pub fn set_app_prefs(&mut self, prefs: prefs::AppPrefs) {
+        self.app_prefs = prefs;
     }
     pub fn safe_mode(&self) -> Option<SafeModeReason> {
         self.safe_mode
@@ -500,11 +508,48 @@ impl Store {
     }
 
     /// One live preview per store: making another explicitly expires the previous token.
+    #[allow(dead_code)]
     pub fn preview_import(&mut self, config: Config, metadata: Vec<MigrationItem>) -> String {
+        self.preview_import_with_assets(config, metadata, BTreeMap::new())
+    }
+
+    /// Stages a previewed import together with any ZIP image bytes to be written on save.
+    pub fn preview_import_with_assets(
+        &mut self,
+        config: Config,
+        metadata: Vec<MigrationItem>,
+        assets: BTreeMap<String, Vec<u8>>,
+    ) -> String {
         let token = uuid::Uuid::new_v4().to_string();
         self.pending_import = Some((config, metadata));
         self.pending_import_token = Some(token.clone());
+        self.pending_import_assets = assets;
         token
+    }
+
+    /// Validates `token` and `config` against the staged import and returns its
+    /// staged image bytes without clearing `pending_import` (so a failed asset
+    /// write or publish leaves the preview intact, or caller writes assets before
+    /// `save_config`).
+    pub fn take_pending_import_assets(
+        &mut self,
+        config: &Config,
+        token: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, CommandError> {
+        if config.revision != self.active.revision {
+            return Err(CommandError::RevisionConflict {
+                current: self.active.revision,
+            });
+        }
+        if self.pending_import_token.as_deref() != Some(token)
+            || !self
+                .pending_import
+                .as_ref()
+                .is_some_and(|(preview, _)| preview == config)
+        {
+            return Err(CommandError::TokenExpired);
+        }
+        Ok(std::mem::take(&mut self.pending_import_assets))
     }
 }
 

@@ -3,7 +3,7 @@ use super::{
     fallback::{load_or_fallback, LoadReport, StoreEnv},
     meta::{MetaHandle, StoreMeta},
     metadata::{metadata_for_config, read_metadata},
-    Store,
+    prefs, Store,
 };
 use crate::{
     error::{file_label, CommandError, IoOp},
@@ -31,6 +31,21 @@ impl Store {
         if let Err(e) = fs::create_dir_all(&dir) {
             tracing::warn!(event = "store.create_dir_failed", error = %e, "data directory not created");
         }
+        let app_prefs = match prefs::load_prefs(&dir) {
+            Ok(loaded) => loaded.app,
+            Err(e) => {
+                tracing::warn!(
+                    event = "store.prefs_unavailable",
+                    file = "prefs.json",
+                    error = %e,
+                    "prefs unavailable; using defaults"
+                );
+                prefs::AppPrefs {
+                    auto_listen_on_start: false,
+                    ..prefs::AppPrefs::default()
+                }
+            }
+        };
         let meta = MetaHandle::new(&dir, StoreMeta::default(), false);
         let report = load_or_fallback(&dir, env);
         // Attached before `install`, so safe mode lands in the runtime's
@@ -52,6 +67,8 @@ impl Store {
             previous_unresolved: vec![],
             pending_import: None,
             pending_import_token: None,
+            pending_import_assets: Default::default(),
+            app_prefs,
             safe_mode: None,
             startup_problems: vec![],
             deferred: vec![],
@@ -93,6 +110,7 @@ impl Store {
         self.previous = report.previous;
         self.pending_import = None;
         self.pending_import_token = None;
+        self.pending_import_assets.clear();
         self.deferred = report.deferred;
         let mut problems = report.problems;
         // R6: the metadata snapshot is the first write into a directory

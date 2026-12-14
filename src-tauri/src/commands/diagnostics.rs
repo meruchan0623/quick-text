@@ -5,7 +5,7 @@
 //! camelCase `ttlHours`).
 use crate::{
     app_state::{DataDir, Managed},
-    commands::import_export::{dialog, Filter},
+    commands::import_export::{async_dialog, Filter},
     diagnostics::{
         bundle::{
             default_file_name, write_bundle_file, HealthReport, Redaction, Snapshot, SystemInfo,
@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
 };
-use tauri::State;
+use tauri::{Manager, State};
 
 /// Save dialog filter for `export_diagnostics`.
 const BUNDLE_FILTERS: &[Filter] = &[("诊断包", &["zip"])];
@@ -46,36 +46,43 @@ pub fn set_log_level(
 /// Writes the diagnostics bundle (see [`crate::diagnostics::bundle`]) where
 /// the user chooses; `Ok(None)` when the dialog is cancelled.
 #[tauri::command(rename_all = "snake_case")]
-pub fn export_diagnostics(
-    store: State<Managed>,
-    control: State<LogLevelControl>,
-    data_dir: State<DataDir>,
+pub async fn export_diagnostics(
+    app: tauri::AppHandle,
     redaction: Redaction,
 ) -> Result<Option<String>, CommandError> {
     // The dialog is modal: choose the target before taking any lock.
-    let Some(target) = dialog(BUNDLE_FILTERS)
+    let Some(handle) = async_dialog(BUNDLE_FILTERS)
         .set_file_name(default_file_name(SystemTime::now()))
         .save_file()
+        .await
     else {
         return Ok(None);
     };
-    let started = Instant::now();
-    let snapshot = Snapshot {
-        now: SystemTime::now(),
-        health: health_report(&store, &control),
-        system: SystemInfo::current(),
-        homes: user_homes(),
-    };
-    let entries = write_bundle_file(&target, &data_dir.0, redaction, &snapshot)
-        .map_err(|e| CommandError::io(IoOp::Write, Some(&target), &e))?;
-    tracing::info!(
-        event = "diagnostics.export",
-        redaction = redaction.as_str(),
-        entries = entries.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "diagnostics bundle written"
-    );
-    Ok(Some(target.to_string_lossy().into_owned()))
+    let target = handle.path().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Managed>();
+        let control = app.state::<LogLevelControl>();
+        let data_dir = app.state::<DataDir>();
+        let started = Instant::now();
+        let snapshot = Snapshot {
+            now: SystemTime::now(),
+            health: health_report(&store, &control),
+            system: SystemInfo::current(),
+            homes: user_homes(),
+        };
+        let entries = write_bundle_file(&target, &data_dir.0, redaction, &snapshot)
+            .map_err(|e| CommandError::io(IoOp::Write, Some(&target), &e))?;
+        tracing::info!(
+            event = "diagnostics.export",
+            redaction = redaction.as_str(),
+            entries = entries.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "diagnostics bundle written"
+        );
+        Ok(Some(target.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 
 /// The runtime half of the bundle. The store lock is held only to clone

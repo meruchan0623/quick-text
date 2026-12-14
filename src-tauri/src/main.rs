@@ -69,8 +69,9 @@ fn main() {
                 Arc::new(quicker_platform::traits::SystemClock),
                 Arc::new(diagnostics::logging::apply_level),
             ));
-            store::prefs::apply_clipboard_prefs(&dir);
             let mut store = store::Store::load(dir);
+            store::prefs::apply_clipboard_options(&store.app_prefs().clipboard);
+            let hint_prefs = store.app_prefs().candidate_hint.clone();
             // Team phrases from the cache, before the engine starts
             // (docs/cloud-phrases.md §3): they work offline too.
             cloud::init(&mut store);
@@ -131,7 +132,6 @@ fn main() {
                 tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
             }
             // The beginner typing hint (settings 「新手提示」), off unless turned on.
-            let hint_prefs = hint::initial_prefs(&app.state::<DataDir>().0);
             app.manage(hint::HintControl::start(
                 app.handle(),
                 engine_for_hint,

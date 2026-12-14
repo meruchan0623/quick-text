@@ -1,7 +1,7 @@
 //! Configuration confirmation, legacy rollback, and import/export commands.
 use crate::{
     app_state::{AppState, Managed},
-    commands::import_export::{dialog, CONFIG_FILTERS, IMPORT_FILTERS},
+    commands::import_export::{async_dialog, CONFIG_FILTERS, IMPORT_FILTERS},
     error::{CommandError, IoOp},
     store::merge_import_metadata,
 };
@@ -15,20 +15,46 @@ use std::{
 use tauri::{Manager, State};
 
 #[tauri::command]
-pub fn save_config(
+pub async fn save_config(
     config: Config,
     import_token: Option<String>,
-    store: State<Managed>,
+    app: tauri::AppHandle,
 ) -> Result<AppState, CommandError> {
-    let mut s = store.lock();
-    s.save_config(config, import_token)?;
-    Ok(s.state())
+    tauri::async_runtime::spawn_blocking(move || {
+        save_config_sync(&app.state::<Managed>(), config, import_token)
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
+
+fn save_config_sync(
+    store: &Managed,
+    config: Config,
+    import_token: Option<String>,
+) -> Result<AppState, CommandError> {
+    if let Some(token) = import_token {
+        let (dir, staged_assets) = {
+            let mut s = store.lock();
+            (
+                s.dir().to_path_buf(),
+                s.take_pending_import_assets(&config, &token)?,
+            )
+        };
+        for (asset, bytes) in staged_assets {
+            crate::assets::write(&dir, &asset, &bytes)
+                .map_err(|e| CommandError::io(IoOp::Write, Some(Path::new(&asset)), &e))?;
+        }
+        store.lock().save_config(config, Some(token))?;
+    } else {
+        store.lock().save_config(config, None)?;
+    }
+    Ok(crate::app_state::state_snapshot(store))
+}
+
 #[tauri::command]
 pub fn rollback(store: State<Managed>) -> Result<AppState, CommandError> {
-    let mut s = store.lock();
-    s.rollback_previous()?;
-    Ok(s.state())
+    store.lock().rollback_previous()?;
+    Ok(crate::app_state::state_snapshot(&store))
 }
 #[tauri::command]
 pub async fn get_foreground(
@@ -53,49 +79,61 @@ pub async fn get_foreground(
 /// in safe mode other than CrashLoop, and for targets inside the data
 /// directory (see `Store::export_active`).
 #[tauri::command]
-pub fn export_config(
+pub async fn export_config(
     path: Option<String>,
-    store: State<Managed>,
+    app: tauri::AppHandle,
 ) -> Result<Option<String>, CommandError> {
     // Pick the target before taking the store lock: the dialog is modal and
     // must not block other commands and the tray while it is open.
-    let target = path.map(PathBuf::from).or_else(|| {
-        dialog(CONFIG_FILTERS)
+    let target = match path {
+        Some(path) => PathBuf::from(path),
+        None => match async_dialog(CONFIG_FILTERS)
             .set_file_name("quicktext-config.zip")
             .save_file()
-    });
-    let Some(target) = target else {
-        return Ok(None);
-    };
-    // Reading and packing the images happens outside the store lock; only the protected atomic
-    // write holds it, as for Excel.
-    let (snapshot, dir, active) = {
-        let s = store.lock();
-        (
-            s.export_snapshot()?,
-            s.dir().to_path_buf(),
-            s.active.clone(),
-        )
-    };
-    let bytes = crate::package_zip::build(&dir, &active, &snapshot)?;
-    store.lock().export_bytes(&target, &bytes)?;
-    Ok(Some(target.to_string_lossy().into_owned()))
-}
-/// Without `path`, asks for a package (ZIP or JSON) or Excel; `Ok(None)` when the user cancels.
-#[tauri::command]
-pub fn import_config(
-    path: Option<String>,
-    strategy: String,
-    store: State<Managed>,
-) -> Result<Option<serde_json::Value>, CommandError> {
-    let path = match path {
-        Some(path) => PathBuf::from(path),
-        None => match dialog(IMPORT_FILTERS).pick_file() {
-            Some(path) => path,
+            .await
+        {
+            Some(handle) => handle.path().to_path_buf(),
             None => return Ok(None),
         },
     };
-    import_from(&path, &strategy, &store).map(Some)
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Managed>();
+        // Reading and packing the images happens outside the store lock; only the protected atomic
+        // write holds it, as for Excel.
+        let (snapshot, dir, active) = {
+            let s = store.lock();
+            (
+                s.export_snapshot()?,
+                s.dir().to_path_buf(),
+                s.active.clone(),
+            )
+        };
+        let bytes = crate::package_zip::build(&dir, &active, &snapshot)?;
+        store.lock().export_bytes(&target, &bytes)?;
+        Ok(Some(target.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(CommandError::task_failed)?
+}
+/// Without `path`, asks for a package (ZIP or JSON) or Excel; `Ok(None)` when the user cancels.
+#[tauri::command]
+pub async fn import_config(
+    path: Option<String>,
+    strategy: String,
+    app: tauri::AppHandle,
+) -> Result<Option<serde_json::Value>, CommandError> {
+    let path = match path {
+        Some(path) => PathBuf::from(path),
+        None => match async_dialog(IMPORT_FILTERS).pick_file().await {
+            Some(handle) => handle.path().to_path_buf(),
+            None => return Ok(None),
+        },
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        import_from(&path, &strategy, &app.state::<Managed>()).map(Some)
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 
 /// What an import file turned out to be, by its content: a ZIP holds a package or is a workbook
@@ -313,18 +351,20 @@ fn import_from(
     );
     candidate.revision = s.active.revision;
     drop(s);
-    // Every check has passed: only now do the images reach the library. Without the store lock,
-    // since a package can hold thousands of files to sync. A preview that is then cancelled leaves
-    // unused files, which the library allows (nothing refers to them; §2).
+    // Stage referenced ZIP images in memory until the user confirms `save_config(config, Some(token))`
+    // so cancelling a preview never leaves orphan files in `assets/`.
+    let mut staged_assets = BTreeMap::new();
     for rule in &incoming.rules {
         if let Action::Image { asset, .. } = &rule.action {
             if let Some(bytes) = assets.get(asset) {
-                crate::assets::write(&data_dir, asset, bytes)
-                    .map_err(|e| CommandError::io(IoOp::Write, Some(Path::new(asset)), &e))?;
+                staged_assets.insert(asset.clone(), bytes.clone());
             }
         }
     }
-    let token = store.lock().preview_import(candidate.clone(), unresolved);
+    let token =
+        store
+            .lock()
+            .preview_import_with_assets(candidate.clone(), unresolved, staged_assets);
     Ok(serde_json::json!({"config":candidate,"report":report,"token":token}))
 }
 
@@ -1019,10 +1059,15 @@ mod package_import_tests {
             );
             let preview = import_from(&path, "merge", &world.store).unwrap();
             assert!(rule_enabled(&preview, "a"), "{name}");
-            assert!(crate::assets::contains(&world.data, &asset), "{name}");
+            // Preview does not write assets/ until save_config confirms.
+            assert!(!crate::assets::contains(&world.data, &asset), "{name}");
             assert!(preview["report"]
                 .to_string()
                 .contains("配置包 导入 1 条指令"));
+            let config: Config = serde_json::from_value(preview["config"].clone()).unwrap();
+            let token = preview["token"].as_str().unwrap().to_string();
+            save_config_sync(&world.store, config, Some(token)).unwrap();
+            assert!(crate::assets::contains(&world.data, &asset), "{name}");
         }
     }
 
@@ -1120,6 +1165,10 @@ mod package_import_tests {
             .unwrap()
             .iter()
             .any(|rule| rule["id"] == "raw"));
+        assert!(!crate::assets::contains(&world.data, &asset));
+        let config: Config = serde_json::from_value(preview["config"].clone()).unwrap();
+        let token = preview["token"].as_str().unwrap().to_string();
+        save_config_sync(&world.store, config, Some(token)).unwrap();
         assert!(crate::assets::contains(&world.data, &asset));
     }
 
@@ -1140,6 +1189,10 @@ mod package_import_tests {
         let to = World::new();
         let preview = import_from(&path, "replace", &to.store).unwrap();
         assert!(rule_enabled(&preview, "a"));
+        assert!(!crate::assets::contains(&to.data, &asset));
+        let config: Config = serde_json::from_value(preview["config"].clone()).unwrap();
+        let token = preview["token"].as_str().unwrap().to_string();
+        save_config_sync(&to.store, config, Some(token)).unwrap();
         assert_eq!(
             fs::read(crate::assets::dir(&to.data).join(&asset)).unwrap(),
             PNG

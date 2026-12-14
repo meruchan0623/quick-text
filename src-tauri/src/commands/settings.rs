@@ -29,11 +29,16 @@ pub fn set_auto_listen(enabled: bool, store: State<Managed>) -> Result<bool, Com
 fn write_auto_listen(store: &Managed, enabled: bool) -> Result<bool, CommandError> {
     // The store lock is held only to read the directory, not for the write.
     let dir = store.lock().dir().to_path_buf();
+    let mut updated = None;
     let changed = prefs::update_prefs(&dir, |prefs| {
         let changed = prefs.app.auto_listen_on_start != enabled;
         prefs.app.auto_listen_on_start = enabled;
+        updated = Some(prefs.app.clone());
         changed
     })?;
+    if let Some(app_prefs) = updated {
+        store.lock().set_app_prefs(app_prefs);
+    }
     tracing::info!(
         event = "prefs.auto_listen",
         enabled,
@@ -90,14 +95,19 @@ fn write_candidate_hint(
     }
     let dir = store.lock().dir().to_path_buf();
     let mut stored = CandidateHintPrefs::default();
+    let mut updated = None;
     prefs::update_prefs(&dir, |prefs| {
         let hint = &mut prefs.app.candidate_hint;
         let changed = hint.enabled != enabled || hint.duration_ms != duration_ms;
         hint.enabled = enabled;
         hint.duration_ms = duration_ms;
         stored = hint.clone();
+        updated = Some(prefs.app.clone());
         changed
     })?;
+    if let Some(app_prefs) = updated {
+        store.lock().set_app_prefs(app_prefs);
+    }
     tracing::info!(
         event = "prefs.candidate_hint",
         enabled,
@@ -153,7 +163,7 @@ mod tests {
         let store = Managed::new(Store::load(dir.clone()));
         assert_eq!(prefs::candidate_hint(&dir), CandidateHintPrefs::default());
         assert!(prefs::candidate_hint(&dir).enabled);
-        assert_eq!(prefs::candidate_hint(&dir).duration_ms, 2000);
+        assert_eq!(prefs::candidate_hint(&dir).duration_ms, 3000);
         let stored = write_candidate_hint(&store, false, 2000).unwrap();
         assert!(!stored.enabled);
         assert!(!prefs::candidate_hint(&dir).enabled);

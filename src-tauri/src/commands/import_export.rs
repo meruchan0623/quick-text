@@ -1,6 +1,7 @@
 //! File pickers. 0.5 adds `export` and 0.5.x `import_preview` / `import_commit`
 //! here; the legacy `export_config` / `import_config` live in `legacy.rs`.
-use crate::error::CommandError;
+use crate::{app_state::Managed, error::CommandError};
+use tauri::Manager;
 
 /// A file dialog filter: display name and extensions without the dot.
 pub type Filter = (&'static str, &'static [&'static str]);
@@ -28,18 +29,21 @@ fn filters(kind: &str) -> &'static [Filter] {
     }
 }
 
-pub fn dialog(filters: &[Filter]) -> rfd::FileDialog {
-    filters
-        .iter()
-        .fold(rfd::FileDialog::new(), |dialog, &(name, extensions)| {
-            dialog.add_filter(name, extensions)
-        })
+pub fn async_dialog(filters: &[Filter]) -> rfd::AsyncFileDialog {
+    filters.iter().fold(
+        rfd::AsyncFileDialog::new(),
+        |dialog, &(name, extensions)| dialog.add_filter(name, extensions),
+    )
 }
 
 /// Returns `Ok(None)` when the user cancels the dialog.
 #[tauri::command]
 pub fn choose_file(kind: String) -> Result<Option<Vec<String>>, CommandError> {
-    let dialog = dialog(filters(&kind));
+    let dialog = filters(&kind)
+        .iter()
+        .fold(rfd::FileDialog::new(), |d, &(name, extensions)| {
+            d.add_filter(name, extensions)
+        });
     Ok(if kind == "files" {
         dialog.pick_files().map(|p| {
             p.into_iter()
@@ -55,41 +59,57 @@ pub fn choose_file(kind: String) -> Result<Option<Vec<String>>, CommandError> {
 
 /// Generate outside the store lock; only the protected atomic write holds it.
 #[tauri::command]
-pub fn export_excel_template(
+pub async fn export_excel_template(
     path: Option<String>,
-    store: tauri::State<crate::app_state::Managed>,
+    app: tauri::AppHandle,
 ) -> Result<Option<String>, CommandError> {
-    let target = path.map(std::path::PathBuf::from).or_else(|| {
-        dialog(&[("Excel 填写模板", &["xlsx"])])
+    let target = match path {
+        Some(path) => std::path::PathBuf::from(path),
+        None => match async_dialog(&[("Excel 填写模板", &["xlsx"])])
             .set_file_name("quicktext-template.xlsx")
             .save_file()
-    });
-    let Some(target) = target else {
-        return Ok(None);
+            .await
+        {
+            Some(handle) => handle.path().to_path_buf(),
+            None => return Ok(None),
+        },
     };
-    let bytes = crate::excel::template().map_err(CommandError::validation)?;
-    store.lock().export_bytes(&target, &bytes)?;
-    Ok(Some(target.to_string_lossy().into_owned()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Managed>();
+        let bytes = crate::excel::template().map_err(CommandError::validation)?;
+        store.lock().export_bytes(&target, &bytes)?;
+        Ok(Some(target.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 
 /// Export the active configuration; generation uses a coherent JSON-equivalent snapshot.
 #[tauri::command]
-pub fn export_excel_config(
+pub async fn export_excel_config(
     path: Option<String>,
-    store: tauri::State<crate::app_state::Managed>,
+    app: tauri::AppHandle,
 ) -> Result<Option<String>, CommandError> {
-    let target = path.map(std::path::PathBuf::from).or_else(|| {
-        dialog(&[("Excel 配置", &["xlsx"])])
+    let target = match path {
+        Some(path) => std::path::PathBuf::from(path),
+        None => match async_dialog(&[("Excel 配置", &["xlsx"])])
             .set_file_name("quicktext-config.xlsx")
             .save_file()
-    });
-    let Some(target) = target else {
-        return Ok(None);
+            .await
+        {
+            Some(handle) => handle.path().to_path_buf(),
+            None => return Ok(None),
+        },
     };
-    let snapshot = store.lock().export_snapshot()?;
-    let bytes = crate::excel::export_config(&snapshot).map_err(CommandError::validation)?;
-    store.lock().export_bytes(&target, &bytes)?;
-    Ok(Some(target.to_string_lossy().into_owned()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Managed>();
+        let snapshot = store.lock().export_snapshot()?;
+        let bytes = crate::excel::export_config(&snapshot).map_err(CommandError::validation)?;
+        store.lock().export_bytes(&target, &bytes)?;
+        Ok(Some(target.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 
 #[cfg(test)]

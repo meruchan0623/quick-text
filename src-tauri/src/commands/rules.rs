@@ -6,8 +6,11 @@ use crate::{
 };
 use quicker_domain::*;
 use serde::Serialize;
-use std::{fs, path::Path};
-use tauri::State;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use tauri::{Manager, State};
 
 #[derive(Serialize)]
 pub struct Validation {
@@ -62,27 +65,40 @@ pub fn parse_source(dialect: Dialect, source: String) -> serde_json::Value {
     }
 }
 #[tauri::command]
-pub fn preview_file(source: ContentSource) -> Result<String, CommandError> {
-    read_content_source(&source).map_err(CommandError::validation)
+pub async fn preview_file(source: ContentSource) -> Result<String, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_content_source(&source).map_err(CommandError::validation)
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 #[tauri::command]
-pub fn preview_image(path: String) -> Result<String, CommandError> {
-    thumbnail_data_url(Path::new(&path))
+pub async fn preview_image(path: String) -> Result<String, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || thumbnail_data_url(Path::new(&path)))
+        .await
+        .map_err(CommandError::task_failed)?
 }
 /// `import_image_asset` (docs/image-and-zip-package.md §7): checks the image and copies it into
 /// the asset library; the rule no longer depends on the original file.
 #[tauri::command]
-pub fn import_image_asset(
+pub async fn import_image_asset(
     path: String,
-    store: State<Managed>,
+    app: tauri::AppHandle,
 ) -> Result<crate::assets::ImportedAsset, CommandError> {
-    let dir = store.lock().dir().to_path_buf();
-    crate::assets::import_file(&dir, Path::new(&path))
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<Managed>().lock().dir().to_path_buf();
+        crate::assets::import_file(&dir, Path::new(&path))
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 /// `preview_image_asset` (§7): a library image as `preview_image` shows a file. Only an asset name
 /// is accepted, so this cannot be pointed at any other file.
 #[tauri::command]
-pub fn preview_image_asset(asset: String, store: State<Managed>) -> Result<String, CommandError> {
+pub async fn preview_image_asset(
+    asset: String,
+    app: tauri::AppHandle,
+) -> Result<String, CommandError> {
     if !is_asset_name(&asset) {
         return Err(CommandError::validation(vec![Diagnostic::error(
             IMAGE_ASSET,
@@ -91,8 +107,13 @@ pub fn preview_image_asset(asset: String, store: State<Managed>) -> Result<Strin
         )
         .at("asset")]));
     }
-    let dir = store.lock().dir().to_path_buf();
-    thumbnail_data_url(&crate::assets::dir(&dir).join(asset))
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<Managed>().lock().dir().to_path_buf();
+        let file: PathBuf = crate::assets::dir(&dir).join(asset);
+        thumbnail_data_url(&file)
+    })
+    .await
+    .map_err(CommandError::task_failed)?
 }
 fn thumbnail_data_url(file: &Path) -> Result<String, CommandError> {
     use base64::Engine;
