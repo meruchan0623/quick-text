@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { call, usesMock } from './ipc/transport';
 import {
   errorText as describe,
@@ -51,10 +51,10 @@ import {
   unreadableEntries,
 } from './lib/rules';
 import {
+  ASSET_DOWNLOAD_ERROR,
   AUTO_SYNC_MINUTES,
   DEFAULT_AUTO_SYNC_MINUTES,
   autoSyncLabel,
-  ASSET_DOWNLOAD_ERROR,
   cloudMappings,
   cloudRuleName,
   mappingSearchText,
@@ -64,7 +64,9 @@ import {
   type CloudMappingRow,
   type CloudRow,
 } from './lib/cloud';
+import { useRowWindow } from './lib/useRowWindow';
 import { fixedImeErasure } from './lib/capabilities';
+import { toggleBlacklistEntry } from './lib/blacklist';
 import { ruleEditDiagnostics } from './lib/numberFields';
 import { describeMatch } from './lib/describe';
 import { summaryText } from './lib/summary';
@@ -142,6 +144,8 @@ export default function App({
     [localDirty, setLocalDirty] = useState(false),
     [autoListenMissing, setAutoListenMissing] = useState(false);
   const [editingErrors, setEditingErrors] = useState<Data[]>([]);
+  const deferredSearch = useDeferredValue(search);
+  const tableWrapRef = useRef<HTMLDivElement>(null);
   // The import's save in flight, from 「确认导入并生效」 until it is done or failed: its dialog
   // cannot be closed meanwhile (review C10, see there).
   const [importing, setImporting] = useState(false);
@@ -711,30 +715,72 @@ export default function App({
             },
           }),
           editorRevision.current,
-          (local, saved) => ({
+          (local) => ({
             ...local,
-            blacklist: saved.blacklist,
+            blacklist: toggleBlacklistEntry(local.blacklist, id, checked),
           }),
         ),
-      '已更新黑名单设置',
+      checked ? '已加入黑名单并立即生效' : '已移出黑名单并立即生效',
     );
-  const readable = config.rules.filter(isRule);
-  const unreadable = unreadableEntries(config.rules);
-  const mappingRows = cloudMappings(cloud.state);
-  const unavailableCloudIds = mappingRows
-    .filter((row) => row.entry.source_unavailable)
-    .map((row) => row.entry.cloud_id);
+  const { readable, unreadable, personalGroupCounts, ruleNames, precomputedSearch } =
+    useMemo(() => {
+      const valid: Rule[] = [];
+      const counts = new Map<string, number>();
+      const names = new Map<string, string>();
+      const searchMap = new Map<string, string>();
+      for (const entry of config.rules) {
+        if (isRule(entry)) {
+          valid.push(entry);
+          const gk = groupKey(entry.group);
+          counts.set(gk, (counts.get(gk) ?? 0) + 1);
+          names.set(entry.id, entry.match.value || entry.id);
+          searchMap.set(entry.id, ruleSearchText(entry).toLowerCase());
+        }
+      }
+      return {
+        readable: valid,
+        unreadable: unreadableEntries(config.rules),
+        personalGroupCounts: counts,
+        ruleNames: names,
+        precomputedSearch: searchMap,
+      };
+    }, [config.rules]);
+
+  const { mappingRows, overridden, mappingSearch, unavailableCloudIds } = useMemo(() => {
+    const mRows = cloudMappings(cloud.state);
+    const over = overridingPhrases(cloud.state);
+    const mSearch = new Map<string, string>();
+    const unavailable: string[] = [];
+    for (const row of mRows) {
+      mSearch.set(row.entry.mapping.cloud_id, mappingSearchText(row).toLowerCase());
+      if (row.entry.status === 'source_unavailable') {
+        unavailable.push(row.entry.mapping.cloud_id);
+      }
+    }
+    return {
+      mappingRows: mRows,
+      overridden: over,
+      mappingSearch: mSearch,
+      unavailableCloudIds: unavailable,
+    };
+  }, [cloud.state]);
+
+
   const editingMappingRow =
     editingMappingId === null
       ? null
       : (mappingRows.find((m) => m.entry.mapping.cloud_id === editingMappingId) ?? null);
-  const ruleNames = new Map<string, string>(readable.map((r) => [r.id, r.match.value || r.id]));
   // A team phrase runs as `cloud:<id>` (§4); its name comes from the phrase table or mapping.
   const ruleName = (id: string) => ruleNames.get(id) ?? cloudRuleName(id, cloud.state) ?? id;
-  // 我的指令 rules that an active team phrase or mapping takes the place of (「被团队话术覆盖」).
-  const overridden = overridingPhrases(cloud.state);
-  // An empty group is listed, counted and filtered as 「默认」 (F-04).
-  const groupCounts = countByGroup([...config.rules, ...mappingRows.map((m) => m.entry.mapping)]);
+  // An empty group is listed, counted and filtered as 「默认」 (F-04), including mapped phrases.
+  const groupCounts = useMemo(
+    () =>
+      addGroupCounts(
+        new Map(personalGroupCounts),
+        mappingRows.map((m) => m.entry.mapping.group),
+      ),
+    [personalGroupCounts, mappingRows],
+  );
   const groups = ['全部', ...groupCounts.keys()];
   const totalMineCount = config.rules.length + mappingRows.length;
   const activeSelectionSet = new Set([
@@ -830,7 +876,7 @@ export default function App({
       } else {
         setMessage(
           skipped > 0
-            ? `已映射 ${plan.toMap.length} 条到我的指令，跳过 ${skipped} 条`
+            ? `已映射 ${plan.toMap.length} 条到我的指令，跳过 ${skipped} 条不可映射`
             : `已映射 ${plan.toMap.length} 条团队话术到我的指令`,
         );
       }
@@ -838,27 +884,30 @@ export default function App({
     return ok;
   };
   const unmapPhrases = async (ids: string[]): Promise<boolean> => {
-    if (ids.length === 0) return false;
-    return cloudRun(async () => {
+    let ok = false;
+    await cloudRun(async () => {
       await cloudSyncer.unmapRules(ids);
+      ok = true;
       setMessage(ids.length === 1 ? '已取消团队话术映射' : `已取消 ${ids.length} 条团队话术映射`);
     });
+    return ok;
   };
   const copyPhrases = async (inputRows: CloudRow[]): Promise<boolean> => {
     const plan = planCloudCopy(inputRows, platform);
     if (plan.toCopy.length === 0) {
-      if (plan.ineligible.length > 0) setError(plan.ineligible[0].reason);
+      setError(plan.ineligible[0]?.reason ?? '所选团队话术当前无法复制');
       return false;
     }
     const copies = plan.toCopy.map((c) => c.rule);
     const skipped = plan.ineligible.length;
     const summary =
-      skipped > 0
-        ? `已复制 ${copies.length} 条团队话术到我的指令，跳过 ${skipped} 条不可复制`
-        : copies.length === 1
-          ? `已将「${copies[0].match.value}」复制到我的指令`
+      inputRows.length === 1
+        ? `已将「${copies[0]?.match.value ?? ''}」复制到我的指令`
+        : skipped > 0
+          ? `已复制 ${copies.length} 条团队话术到我的指令，跳过 ${skipped} 条不可复制`
           : `已复制 ${copies.length} 条团队话术到我的指令`;
-    return run(() => save((c) => ({ ...c, rules: [...c.rules, ...copies] })), summary);
+    const saved = await run(() => save((c) => ({ ...c, rules: [...c.rules, ...copies] })), summary);
+    return Boolean(saved);
   };
   const saveMapping = async (mapping: CloudMapping) => {
     setError('');
@@ -879,18 +928,6 @@ export default function App({
       setError(errorText(e));
     }
   };
-  const changeAutoSyncMinutes = (minutes: number) => {
-    const current = cloud.state?.settings;
-    if (!current || current.auto_sync_minutes === minutes) return;
-    void cloudRun(async () => {
-      await cloudSyncer.saveSettings({
-        enabled: current.enabled,
-        base_url: current.base_url,
-        key: '',
-        auto_sync_minutes: minutes,
-      });
-    });
-  };
   const syncPhrases = () =>
     cloudRun(async () => {
       const s = await cloudSyncer.syncNow();
@@ -902,6 +939,18 @@ export default function App({
           : `团队话术已同步${s.status.revision === null ? '' : ` · v${s.status.revision}`}`,
       );
     });
+  const changeAutoSyncMinutes = (minutes: number) => {
+    const current = cloud.state?.settings;
+    if (!current || current.auto_sync_minutes === minutes) return;
+    void cloudRun(async () => {
+      await cloudSyncer.saveSettings({
+        enabled: current.enabled,
+        base_url: current.base_url,
+        auto_sync_minutes: minutes,
+      });
+      setMessage(`自动同步间隔已改为${autoSyncLabel(minutes)}`);
+    });
+  };
   const disablePhrases = (ids: string[], disabled: boolean) =>
     cloudRun(async () => {
       await cloudSyncer.setDisabled(ids, disabled);
@@ -1040,10 +1089,6 @@ export default function App({
   return (
     <div className="app">
       <header>
-        <div className="brand" aria-hidden="true">
-          <span className="brand-logo" />
-          Quicktext
-        </div>
         <div className="header-status">
           <span role="status">
             <span
@@ -1122,11 +1167,9 @@ export default function App({
           type="button"
           className={`theme-toggle ${theme}`}
           onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-          title={theme === 'dark' ? '切换到白天模式' : '切换到暗黑模式'}
           aria-label={theme === 'dark' ? '切换到白天模式' : '切换到暗黑模式'}
         >
           <span aria-hidden="true" className="theme-icon" />
-          {theme === 'dark' ? '暗黑' : '白天'}
         </button>
       </header>
       <BannerStack view={runtime} onOpenDataDir={() => void openDataDir()} />
@@ -1258,7 +1301,7 @@ export default function App({
                     onClick={() => setGroup(g)}
                   >
                     {g}
-                    <small>{g === '全部' ? config.rules.length : (groupCounts.get(g) ?? 0)}</small>
+                    <small>{g === '全部' ? totalMineCount : (groupCounts.get(g) ?? 0)}</small>
                   </button>
                 ))}
               </div>
@@ -1386,7 +1429,7 @@ export default function App({
                 )}
               </div>
             </div>
-            <div className="table-wrap">
+            <div className="table-wrap" ref={tableWrapRef}>
               <table>
                 <thead>
                   <tr>
@@ -1411,7 +1454,12 @@ export default function App({
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((item) => {
+                  {rowWindow.topHeight > 0 && (
+                    <tr aria-hidden="true" className="virtual-spacer">
+                      <td colSpan={9} style={{ height: rowWindow.topHeight }} />
+                    </tr>
+                  )}
+                  {rows.slice(rowWindow.start, rowWindow.end).map((item) => {
                     if (item.kind === 'mapping') {
                       const { entry, sourceRule } = item.row;
                       const m = entry.mapping;
@@ -1472,7 +1520,7 @@ export default function App({
                               />
                             )}
                             {!m.terminator && m.trigger_mode !== 'immediate' && (
-                              <small className="muted">继承</small>
+                              <small className="muted inline-note">继承</small>
                             )}
                           </td>
                           <td>{m.description || '—'}</td>
@@ -1558,7 +1606,7 @@ export default function App({
                             />
                           )}
                           {!r.terminator && r.trigger_mode !== 'immediate' && (
-                            <small className="muted">继承</small>
+                            <small className="muted inline-note">继承</small>
                           )}
                         </td>
                         <td>{r.description || '—'}</td>
@@ -1600,6 +1648,11 @@ export default function App({
                       </tr>
                     );
                   })}
+                  {rowWindow.bottomHeight > 0 && (
+                    <tr aria-hidden="true" className="virtual-spacer">
+                      <td colSpan={9} style={{ height: rowWindow.bottomHeight }} />
+                    </tr>
+                  )}
                   {unreadableRows.map((u) => (
                     <tr key={`unreadable-${u.index}`} className="unreadable-row">
                       <td />
@@ -1642,144 +1695,178 @@ export default function App({
       )}
       {settingsOpen && (
         <section className="settings">
-          <div className="settings-head">
-            <button type="button" className="back" onClick={() => setTab('manage')}>
-              返回
-            </button>
-            <h2>设置</h2>
-            {localDirty && <span className="revision">参数有未保存修改</span>}
-          </div>
-          {platform === 'macos' && (
-            <p className="muted">
-              <span className="capability-tag experimental">实验性</span> macOS 版功能均为实验性。
-            </p>
-          )}
-          {/* IPC number contract (docs/ipc-contract-0.4.md §6); saving is not blocked. */}
-          {settingsHaveUnsafeNumber(config) && (
-            <p className="unsafe-number-note">
-              配置中含超出可安全保存范围的数值，保存时可能被改写。
-            </p>
-          )}
-          <h3>参数</h3>
-          {/* Edits here only become a write on 「保存参数设置」, but made before the config is read
-              they would be edits of emptyConfig, dropped by the first snapshot. */}
-          <fieldset className="settings-fields" disabled={!editable}>
-            {/* Principle 5 (S-16): the Windows input backend only erases by Backspace, so there is
-                nothing to choose there; a stored `escape` is kept for other platforms. */}
-            {!fixedImeErasure(platform) && (
-              <Field label="默认输入法删除方式">
-                <select
-                  value={config.globals.ime_erasure}
-                  onChange={(e) => change({ ...config.globals, ime_erasure: e.target.value })}
-                >
-                  <option value="escape">按 Esc 关闭选字框</option>
-                  <option value="backspace">Backspace 删除已上屏字符</option>
-                </select>
-              </Field>
+          <div className="settings-shell">
+            <div className="settings-head">
+              <button type="button" className="back" onClick={() => setTab('manage')}>
+                返回
+              </button>
+              <h2>设置</h2>
+              {localDirty && <span className="revision">参数有未保存修改</span>}
+              <button
+                type="button"
+            </div>
+            {platform === 'macos' && (
+              <p className="muted">
+                <span className="capability-tag experimental">实验性</span> macOS 版功能均为实验性。
+              </p>
             )}
-            <BlacklistPicker
-              blacklist={config.globals.blacklist}
-              disabled={!writable}
-              onToggle={toggleBlacklistApp}
-            />
-            <Field label="黑名单程序">
-              <LinesInput
-                rows={5}
-                placeholder="每行一个进程名或应用标识"
-                value={config.globals.blacklist}
-                onChange={(blacklist) => change({ ...config.globals, blacklist })}
-              />
-            </Field>
-            <details className="advanced-settings">
-              <summary>高级设置</summary>
-              <Field label="词分隔符">
-                <input
-                  value={config.globals.word_separators}
-                  onChange={(e) => change({ ...config.globals, word_separators: e.target.value })}
-                />
-              </Field>
-            </details>
-          </fieldset>
-          <button
-            disabled={!editable}
-            onClick={() =>
-              run(async () => {
-                requireReady();
-                const w = await call('get_foreground');
-                const platform = w.platform ?? state?.platform ?? state?.engine_detail?.platform;
-                const identity =
-                  platform === 'macos' ? w.bundle_id : platform === 'windows' ? w.process : '';
-                if (!identity) throw new Error('目标平台或应用标识未确认，黑名单未修改');
-                // The globals as they are now, not as they were before the await.
-                const { globals } = editorConfig.current;
-                change({ ...globals, blacklist: [...new Set([...globals.blacklist, identity])] });
-                setDialog({ title: '窗口信息', data: w });
-              })
-            }
-          >
-            选择当前窗口加入黑名单
-          </button>
-          <div className="section-line">
-            {autoListen !== null && (
-              <label title={autoListenMissing ? '当前版本的桌面引擎不支持此设置' : undefined}>
-                {/* Not `editable`: safe mode allows set_auto_listen, unlike set_autostart
-                    (ipc-contract §5; prefs live apart from what safe mode protects), and turning
-                    it off can be the way out of a crash loop. */}
-                <input
-                  type="checkbox"
-                  checked={autoListen}
-                  disabled={!ready || autoListenMissing}
-                  onChange={(e) => setAutoListen(e.target.checked)}
-                />
-                启动时自动开始监听
-              </label>
+            {/* IPC number contract (docs/ipc-contract-0.4.md §6); saving is not blocked. */}
+            {settingsHaveUnsafeNumber(config) && (
+              <p className="unsafe-number-note">
+                配置中含超出可安全保存范围的数值，保存时可能被改写。
+              </p>
             )}
-          </div>
-          <button
-            className="primary"
-            disabled={!writable}
-            onClick={() => run(() => save(), '参数已保存并立即生效')}
-          >
-            保存参数设置
-          </button>
-          <button
-            disabled={!writable || !localDirty}
-            onClick={() => {
-              if (shown.current) receive(shown.current);
-              setNewer(null);
-              setMessage('已取消未保存的参数修改');
-            }}
-          >
-            取消修改
-          </button>
-          <CandidateHintSection
-            key={
-              isCandidateHint(state?.candidate_hint)
-                ? `${state.candidate_hint.enabled}-${state.candidate_hint.duration_ms}`
-                : 'none'
-            }
-            stored={isCandidateHint(state?.candidate_hint) ? state.candidate_hint : undefined}
-            disabled={!ready}
-          />
-          {cloud.status !== 'unsupported' && (
-            <CloudSettingsSection
-              view={cloud}
-              focusOnMount={cloudFocus}
-              onSave={(input) => cloudSyncer.saveSettings(input)}
-              onSync={() => cloudSyncer.syncNow()}
+            <div className="settings-grid">
+              <div className="settings-col settings-col-main">
+                <section className="settings-card settings-params-card" aria-label="参数">
+                  <h3>参数</h3>
+                  {/* Edits here only become a write on 「保存参数设置」, but made before the config is read
+                      they would be edits of emptyConfig, dropped by the first snapshot. */}
+                  <fieldset className="settings-fields" disabled={!editable}>
+                    {/* Principle 5 (S-16): the Windows input backend only erases by Backspace, so there is
+                        nothing to choose there; a stored `escape` is kept for other platforms. */}
+                    {!fixedImeErasure(platform) && (
+                      <Field label="默认输入法删除方式">
+                        <select
+                          value={config.globals.ime_erasure}
+                          onChange={(e) => change({ ...config.globals, ime_erasure: e.target.value })}
+                        >
+                          <option value="escape">按 Esc 关闭选字框</option>
+                          <option value="backspace">Backspace 删除已上屏字符</option>
+                        </select>
+                      </Field>
+                    )}
+                    <BlacklistPicker
+                      blacklist={config.globals.blacklist}
+                      disabled={!writable}
+                      onToggle={toggleBlacklistApp}
+                    />
+                    <Field label="黑名单程序">
+                      <LinesInput
+                        rows={5}
+                        placeholder="每行一个进程名或应用标识"
+                        value={config.globals.blacklist}
+                        onChange={(blacklist) => change({ ...config.globals, blacklist })}
+                      />
+                    </Field>
+                    <div className="blacklist-actions">
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        onClick={() =>
+                          run(async () => {
+                            requireReady();
+                            const w = await call('get_foreground');
+                            const platform =
+                              w.platform ?? state?.platform ?? state?.engine_detail?.platform;
+                            const identity =
+                              platform === 'macos'
+                                ? w.bundle_id
+                                : platform === 'windows'
+                                  ? w.process
+                                  : '';
+                            if (!identity) throw new Error('目标平台或应用标识未确认，黑名单未修改');
+                            // The globals as they are now, not as they were before the await.
+                            const { globals } = editorConfig.current;
+                            change({
+                              ...globals,
+                              blacklist: [...new Set([...globals.blacklist, identity])],
+                            });
+                            setDialog({ title: '窗口信息', data: w });
+                          })
+                        }
+                      >
+                        选择当前窗口加入黑名单
+                      </button>
+                    </div>
+                    <details className="advanced-settings">
+                      <summary>高级设置</summary>
+                      <Field label="词分隔符">
+                        <input
+                          value={config.globals.word_separators}
+                          onChange={(e) =>
+                            change({ ...config.globals, word_separators: e.target.value })
+                          }
+                        />
+                      </Field>
+                    </details>
+                  </fieldset>
+                  <div className="settings-card-actions">
+                    <button
+                      className="primary"
+                      disabled={!writable}
+                      onClick={() => run(() => save(), '参数已保存并立即生效')}
+                    >
+                      保存参数设置
+                    </button>
+                    <button
+                      disabled={!writable || !localDirty}
+                      onClick={() => {
+                        if (shown.current) receive(shown.current);
+                        setNewer(null);
+                        setMessage('已取消未保存的参数修改');
+                      }}
+                    >
+                      取消修改
+                    </button>
+                  </div>
+                </section>
+                {autoListen !== null && (
+                  <div className="settings-card settings-pref-card">
+                    <label
+                      className="settings-pref-toggle"
+                      title={autoListenMissing ? '当前版本的桌面引擎不支持此设置' : undefined}
+                    >
+                      {/* Not `editable`: safe mode allows set_auto_listen, unlike set_autostart
+                          (ipc-contract §5; prefs live apart from what safe mode protects), and turning
+                          it off can be the way out of a crash loop. */}
+                      <input
+                        type="checkbox"
+                        checked={autoListen}
+                        disabled={!ready || autoListenMissing}
+                        onChange={(e) => setAutoListen(e.target.checked)}
+                      />
+                      启动时自动开始监听
+                    </label>
+                  </div>
+                )}
+              </div>
+              <div className="settings-col settings-col-side">
+                <CandidateHintSection
+                  key={
+                    isCandidateHint(state?.candidate_hint)
+                      ? `${state.candidate_hint.enabled}-${state.candidate_hint.duration_ms}`
+                      : 'none'
+                  }
+                  stored={isCandidateHint(state?.candidate_hint) ? state.candidate_hint : undefined}
+                  disabled={!ready}
+                />
+                {cloud.status !== 'unsupported' && (
+                  <CloudSettingsSection
+                    view={cloud}
+                    focusOnMount={cloudFocus}
+                    onSave={(input) => cloudSyncer.saveSettings(input)}
+                    onSync={() => cloudSyncer.syncNow()}
+                  />
+                )}
+                <UpdateSection updates={updates} />
+              </div>
+            </div>
+            <HistoryList
+              rows={runtime.status === 'ready' ? runtime.history : []}
+              ruleName={ruleName}
             />
-          )}
-          <UpdateSection updates={updates} />
-          <HistoryList
-            rows={runtime.status === 'ready' ? runtime.history : []}
-            ruleName={ruleName}
-          />
-          <p className="muted license">
-            Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md ·{' '}
-            <button type="button" className="link-button" onClick={() => void openProjectPage()}>
-              GitHub 项目
-            </button>
-          </p>
+            <p className="muted license">
+              Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md ·{' '}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => void openProjectPage()}
+              >
+                GitHub 项目
+              </button>
+            </p>
+          </div>
         </section>
       )}
       <footer>

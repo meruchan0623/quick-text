@@ -246,10 +246,9 @@ export default function UpdateSection({ updates }: { updates: UpdateController }
   const ready = latest !== null && (result?.ready === true || (mine && download.done));
   const running = mine && download.running;
   return (
-    <>
+    <section className="settings-card update-card" aria-label="更新">
       <h3>更新</h3>
-      <div className="update-card">
-        <div className="update-head">
+      <div className="update-head">
           <span>
             当前版本 <strong>{current === null ? '—' : withV(current)}</strong>
           </span>
@@ -330,7 +329,6 @@ export default function UpdateSection({ updates }: { updates: UpdateController }
             自动检查更新
           </label>
         </div>
-      </div>
-    </>
+    </section>
   );
 }

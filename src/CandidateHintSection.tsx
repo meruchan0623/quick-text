@@ -53,7 +53,7 @@ export default function CandidateHintSection({
   };
 
   return (
-    <section className="hint-card" aria-label="新手提示">
+    <section className="settings-card hint-card" aria-label="新手提示">
       <h3>新手提示</h3>
       <div className="hint-row">
         <div className="hint-head">

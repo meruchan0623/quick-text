@@ -1,7 +1,7 @@
 // 团队话术 (docs/cloud-phrases.md §6): the read-only list of the phrase table synced from the phrase
 // server, and its sync settings. Nothing here edits the table: a phrase is viewed, mapped into
 // 我的指令 (`onMap`) or switched off on this computer only. Display rules live in ./lib/cloud.ts.
-import { useEffect, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { describeError, diagnosticText, parseCommandError } from './ipc/errors';
 import type { CloudView } from './ipc/events';
 import { label } from './ipc/labels';
@@ -11,6 +11,7 @@ import {
   actionBody,
   ASSET_DOWNLOAD_ERROR,
   AUTO_SYNC_MINUTES,
+  DEFAULT_AUTO_SYNC_MINUTES,
   autoSyncLabel,
   canMapPhrase,
   cloudErrorText,
@@ -26,6 +27,7 @@ import {
   triggerText,
   type CloudRow,
 } from './lib/cloud';
+import { useRowWindow } from './lib/useRowWindow';
 import {
   countByGroup,
   groupKey,
@@ -364,10 +366,11 @@ export default function CloudPhrases({
   onOpenSettings: () => void;
 }) {
   const [search, setSearch] = useState('');
-import { useEffect, useState } from 'react';
+  const deferredSearch = useDeferredValue(search);
   const [group, setGroup] = useState('全部');
   const [selected, setSelected] = useState<string[]>([]);
   const [viewing, setViewing] = useState<string | null>(null);
+  const tableWrapRef = useRef<HTMLDivElement>(null);
   const state = view.state;
 
   const { rows, phrases, unreadable, groupCounts, groups, searchIndex } = useMemo(() => {
@@ -419,6 +422,11 @@ import { useEffect, useState } from 'react';
         .sort((a, b) => a.rule.match.value.localeCompare(b.rule.match.value)),
     [phrases, current, needle, searchIndex],
   );
+  const rowWindow = useRowWindow(shown.length, tableWrapRef, {
+    rowHeight: 34,
+    overscan: 16,
+    threshold: 200,
+  });
 
   if (state === null)
     return (
@@ -572,6 +580,7 @@ import { useEffect, useState } from 'react';
           </span>
         </div>
       </div>
+      <div className="table-wrap" ref={tableWrapRef}>
         <table className="cloud-table">
           <thead>
             <tr>
@@ -597,8 +606,12 @@ import { useEffect, useState } from 'react';
             </tr>
           </thead>
           <tbody>
+            {rowWindow.topHeight > 0 && (
+              <tr aria-hidden="true" className="virtual-spacer">
+                <td colSpan={10} style={{ height: rowWindow.topHeight }} />
               </tr>
             )}
+            {shown.slice(rowWindow.start, rowWindow.end).map((phrase) => {
               const { entry, rule } = phrase;
               const mapped = isMapped(entry);
               const { reason } = canMapPhrase(phrase);
@@ -715,6 +728,9 @@ import { useEffect, useState } from 'react';
                 </tr>
               );
             })}
+            {rowWindow.bottomHeight > 0 && (
+              <tr aria-hidden="true" className="virtual-spacer">
+                <td colSpan={10} style={{ height: rowWindow.bottomHeight }} />
               </tr>
             )}
             {shownUnreadable.map(({ entry }) => (
@@ -774,7 +790,7 @@ interface Draft {
 const draftOf = (settings: CloudSettings | null): Draft => ({
   enabled: settings?.enabled ?? true,
   base_url: settings?.base_url ?? '',
-  auto_sync_minutes: settings?.auto_sync_minutes ?? 30,
+  auto_sync_minutes: settings?.auto_sync_minutes ?? DEFAULT_AUTO_SYNC_MINUTES,
   key: '',
   keyMode: 'keep',
 });
@@ -890,7 +906,7 @@ export function CloudSettingsSection({
     ? AUTO_SYNC_MINUTES
     : [...AUTO_SYNC_MINUTES, draft.auto_sync_minutes];
   return (
-    <>
+    <section className="settings-card cloud-settings-card" aria-label="团队话术同步">
       <h3>团队话术同步</h3>
       {!ready ? (
         <p className="muted">
@@ -972,7 +988,7 @@ export function CloudSettingsSection({
               </select>
             </label>
           </fieldset>
-          <div className="inline">
+          <div className="inline settings-card-actions">
             <button
               className="primary"
               disabled={saving || view.pending !== null}

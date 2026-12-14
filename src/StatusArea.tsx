@@ -43,43 +43,45 @@ export function HistoryList({
   ruleName: (id: string) => string;
 }) {
   return (
-    <>
+    <section className="settings-card settings-history-card" aria-label="日志">
       <h3>日志</h3>
       {rows.length > 0 ? (
-        <table className="history-table">
-          <thead>
-            <tr>
-              <th>时间</th>
-              <th>指令</th>
-              <th>方式</th>
-              <th>程序</th>
-              <th>结果</th>
-              <th>耗时</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => {
-              const { entry } = row;
-              const more = suppressedText(row);
-              return (
-                <tr key={entry.seq} className={`outcome-${entry.outcome}`}>
-                  <td>{clock(entry.at_ms, true)}</td>
-                  <td>{ruleName(entry.rule_id)}</td>
-                  <td>{label(triggerNames, entry.trigger)}</td>
-                  <td>{entry.process ?? '—'}</td>
-                  <td>
-                    {outcomeText(entry)}
-                    {more && <small> · {more}</small>}
-                  </td>
-                  <td>{formatDuration(entry.timings.total_us) ?? '—'}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <div className="history-table-wrap">
+          <table className="history-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>指令</th>
+                <th>方式</th>
+                <th>程序</th>
+                <th>结果</th>
+                <th>耗时</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const { entry } = row;
+                const more = suppressedText(row);
+                return (
+                  <tr key={entry.seq} className={`outcome-${entry.outcome}`}>
+                    <td>{clock(entry.at_ms, true)}</td>
+                    <td>{ruleName(entry.rule_id)}</td>
+                    <td>{label(triggerNames, entry.trigger)}</td>
+                    <td>{entry.process ?? '—'}</td>
+                    <td>
+                      {outcomeText(entry)}
+                      {more && <small> · {more}</small>}
+                    </td>
+                    <td>{formatDuration(entry.timings.total_us) ?? '—'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       ) : (
         <p className="muted">暂无执行记录</p>
       )}
-    </>
+    </section>
   );
 }
