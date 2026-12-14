@@ -228,6 +228,12 @@ impl Worker {
         let Some(place) = place(&self.app) else {
             return self.hide();
         };
+        #[cfg(windows)]
+        if self.shown.is_none() {
+            if let Ok(hwnd) = self.window.hwnd() {
+                quicker_platform::prepare_hidden_overlay(hwnd.0 as isize, place.x, place.y);
+            }
+        }
         self.seq += 1;
         let payload = Payload {
             seq: self.seq,
@@ -252,7 +258,7 @@ impl Worker {
             return;
         }
         self.pending = None;
-        let height = ((height * place.scale).ceil() as u32).clamp(1, place.max_height.max(1));
+        let height = physical_height(height, place.scale, place.max_height);
         #[cfg(windows)]
         {
             if let Ok(hwnd) = self.window.hwnd() {
@@ -317,17 +323,30 @@ fn place(app: &AppHandle) -> Option<Place> {
         .or_else(|| app.primary_monitor().ok().flatten())?;
     let scale = monitor.scale_factor();
     let area = monitor.work_area();
-    let (left, top) = (area.position.x, area.position.y);
-    let (width, height) = (area.size.width as f64, area.size.height as f64);
+    Some(place_in_work_area(
+        area.position.x,
+        area.position.y,
+        area.size.width,
+        area.size.height,
+        scale,
+    ))
+}
+
+fn place_in_work_area(left: i32, top: i32, width: u32, height: u32, scale: f64) -> Place {
+    let (width, height) = (width as f64, height as f64);
     let gutter = 16.0 * scale;
     let panel = (width / 4.0 - 2.0 * gutter).max(200.0 * scale);
-    Some(Place {
+    Place {
         x: left + (width - panel - gutter).round() as i32,
         y: top + (height * 0.18).round() as i32,
         width: panel.round() as u32,
         max_height: (height * 0.5).round() as u32,
         scale,
-    })
+    }
+}
+
+fn physical_height(measured_css: f64, scale: f64, max_height: u32) -> u32 {
+    ((measured_css * scale).ceil() as u32).clamp(1, max_height.max(1))
 }
 
 /// What 「预览效果」 shows.
@@ -372,6 +391,42 @@ fn sample() -> HintMatch {
 }
 
 /// Applies the stored setting at startup.
+#[allow(dead_code)]
 pub fn initial_prefs(dir: &std::path::Path) -> CandidateHintPrefs {
     crate::store::prefs::candidate_hint(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_in_work_area_scales_independently_for_150_and_100_monitors() {
+        // 150% primary monitor: 3840x2100 work area at (0, 0).
+        let hi = place_in_work_area(0, 0, 3840, 2100, 1.5);
+        assert_eq!(hi.scale, 1.5);
+        assert_eq!(hi.width, 912);
+        assert_eq!(hi.max_height, 1050);
+        assert_eq!(hi.x, 3840 - 912 - 24);
+        assert_eq!(hi.y, 378);
+        assert_eq!((f64::from(hi.width) / hi.scale).round() as u32, 608);
+
+        // 100% secondary monitor: 1920x1040 work area placed to the right at x=3840.
+        let lo = place_in_work_area(3840, 0, 1920, 1040, 1.0);
+        assert_eq!(lo.scale, 1.0);
+        assert_eq!(lo.width, 448);
+        assert_eq!(lo.max_height, 520);
+        assert_eq!(lo.x, 3840 + 1920 - 448 - 16);
+        assert_eq!(lo.y, 187);
+        assert_eq!((f64::from(lo.width) / lo.scale).round() as u32, 448);
+    }
+
+    #[test]
+    fn place_in_work_area_handles_negative_origin_and_clamps_height() {
+        let left = place_in_work_area(-1920, 0, 1920, 1040, 1.0);
+        assert_eq!(left.x, -1920 + 1920 - 448 - 16);
+        assert_eq!(physical_height(240.0, 1.0, left.max_height), 240);
+        assert_eq!(physical_height(600.0, 1.0, left.max_height), 520);
+        assert_eq!(physical_height(0.0, 1.5, 1050), 1);
+    }
 }

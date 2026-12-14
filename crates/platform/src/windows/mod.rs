@@ -46,7 +46,7 @@ pub(crate) use clipboard::read_clipboard_text;
 pub use foreground::{cursor, foreground};
 pub use input::{engine_ready, input_status, native_ready};
 pub use input::{input_health, reattach};
-pub use overlay::{hint_anchor, show_without_activation};
+pub use overlay::{hint_anchor, prepare_hidden_overlay, show_without_activation};
 pub use recording::finish_and_take;
 pub use recording::finish_recording;
 pub(crate) use recording::recording_started;
