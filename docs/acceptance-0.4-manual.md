@@ -329,7 +329,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
      - `zzl` + 空格；
      - `zzi`；
      - `zzc` + 空格（先在前面写几行文字）。
-  3. 每次执行后切到 Quicker Text 的「运行状态与恢复」，查看「最近执行」。
+  3. 每次执行后切到 Quicktext 的「运行状态与恢复」，查看「最近执行」。
 - **预期结果**：
   - 缩写和终止键被删除，正文逐字正确，光标停在正文末尾。
   - `zzm` 的换行正确；`zzc` 把光标移到文末。
@@ -587,7 +587,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
 - **步骤**：
   1. 用 release 构建，运行 P2（10 秒）。
   2. 在 10 秒内切到记事本执行 `zzp` + 空格，再执行 `zzk` + 空格。
-  3. 仍在占用期间切到 Quicker Text，查看：
+  3. 仍在占用期间切到 Quicktext，查看：
      - 「运行状态与恢复」的引擎状态；
      - 状态行；
      - 「平台能力」表。先切到别的窗口再切回来触发刷新，或者点「刷新状态」。
@@ -907,7 +907,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
   6. 检索日志里的 `supervisor.`、`executor.panic`、`executor.rebuilt`。
 - **预期结果**：
   - 日志里 `supervisor.recovering` 的 `incidents=` 依次为 1、2、3、4、5；第 5 次之后紧接着 `supervisor.circuit_open cause="incidents"`（`supervisor.rs:529-546、804-814`）。
-  - 第 5 轮之后：总体状态「故障」，状态行「输入监听已停止」，出现「修复引擎」按钮（`src/StatusArea.tsx:68-74`、`src/status.ts:75-76`）；托盘提示文字「Quicker Text · 输入监听已停止」（`crates/platform/src/health.rs:327`）。托盘、提示文字和界面三处一致。
+  - 第 5 轮之后：总体状态「故障」，状态行「输入监听已停止」，出现「修复引擎」按钮（`src/StatusArea.tsx:68-74`、`src/status.ts:75-76`）；托盘提示文字「Quicktext · 输入监听已停止」（`crates/platform/src/health.rs:327`）。托盘、提示文字和界面三处一致。
   - **系统通知**：S-03 要求熔断时发通知。代码里没有熔断通知（托盘只在恢复监听被拒绝、启动自检失败、规则执行时发通知），**预计此项不通过**，记为缺陷（§12.3 第 16 条）。
   - 第 4 步：不自行恢复；`zzk` 不展开，历史显示失败，记事本里没有任何输出。
   - 第 5 步：界面提示「已开始修复引擎，结果会自动更新」；日志依次有 `supervisor.repair`、`executor.rebuilt`、`supervisor.recovered`；回到「正常」，`zzk` 展开成功。
@@ -1027,7 +1027,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
 - **步骤**：
   1. 用 release 构建，在已备份的数据目录上操作，确认已至少「应用设置」两次（「当前生效 v{N}」，N ≥ 2）。记下规则条数，然后退出。
   2. 用 P1 锁定 `active.json`，保持窗口不关。
-  3. 启动 Quicker Text，观察横幅、状态行、规则列表和各写入入口，持续约 5 秒以上：
+  3. 启动 Quicktext，观察横幅、状态行、规则列表和各写入入口，持续约 5 秒以上：
      - 「＋ 添加指令」；
      - 编辑后「保存」；
      - 批量启用 / 停用；
@@ -1151,7 +1151,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
   3. 退出后再用 P10 核对哈希，把版本改回 1，再启动。
 - **预期结果**：
   - 日志有 `store.newer_schema` 和 `store.safe_mode reason=NewerSchema`。
-  - 横幅显示「已进入安全模式：配置文件来自更新的版本。当前版本以只读方式打开，不会修改或覆盖它，输入监听已暂停；请改用更新版本的 Quicker Text，或打开数据目录检查。」（`src/status.ts:154-155`，`cfa41f2`；不提「导入配置」），处于只读状态，不写运行标记。
+  - 横幅显示「已进入安全模式：配置文件来自更新的版本。当前版本以只读方式打开，不会修改或覆盖它，输入监听已暂停；请改用更新版本的 Quicktext，或打开数据目录检查。」（`src/status.ts:154-155`，`cfa41f2`；不提「导入配置」），处于只读状态，不写运行标记。
   - `active.json` 的哈希与第 2 步改完后的一致，没有被改写。
   - 改回 1 之后正常启动。
 - **通过标准**：不改写更新版本的文件；提示明确。
@@ -1388,7 +1388,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
 | 「导出诊断包？」 | 点「导出诊断包」 | 视为取消，不导出 | | |
 | 「放弃全部未应用草稿？」 | 点「放弃未应用草稿」 | 视为取消，草稿还在 | | |
 | 「回滚到上一个生效版本？」 | 点「恢复上一个版本」 | 视为取消，生效版本不变 | | |
-| 「退出 Quicker Text？」 | 点「退出全部」 | 视为取消，程序继续运行 | | |
+| 「退出 Quicktext？」 | 点「退出全部」 | 视为取消，程序继续运行 | | |
 
 - **结果**：日期 ____；机器 ____；构建 ____；☐通过 ☐不通过 ☐未测；备注 ____
 
@@ -1423,7 +1423,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
 
 - **步骤**：
   1. 程序运行中，用记事本打开 `active.json`，在 `zzk` 那条规则的 `description` 末尾加上 `-EXT`，保存（保持 JSON 合法）。
-  2. 在 Quicker Text 里编辑另一条规则（例如在 `zzp` 的正文末尾加 `-APP`），点「保存」，再点「应用设置」。
+  2. 在 Quicktext 里编辑另一条规则（例如在 `zzp` 的正文末尾加 `-APP`），点「保存」，再点「应用设置」。
   3. 在「运行状态与恢复」点「刷新状态」，再点一次「应用设置」。
   4. 退出程序再启动。在「运行状态与恢复」点「放弃未应用草稿」→「放弃草稿」，让草稿按磁盘上的生效配置（含 `-EXT`）重建。
   5. 重新做第 2 步的修改（`zzp` 加 `-APP`），保存，点「应用设置」。
@@ -1466,7 +1466,7 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
 ### M4-FE-06 事件推送的时延
 
 - **步骤**：
-  1. 把 Quicker Text 窗口和记事本并排放置，「运行状态与恢复」页保持可见。
+  1. 把 Quicktext 窗口和记事本并排放置，「运行状态与恢复」页保持可见。
   2. 在记事本执行 `zzk` + 空格，看「最近执行」多久出现新的一行（不点「刷新状态」）。
   3. 从托盘菜单暂停再恢复，看顶部按钮「暂停监听 / 恢复监听」和状态行的切换。
   4. 用 debug-fi 注入 `hook_unhook` 并输入字母，看状态行的变化顺序。
@@ -1480,8 +1480,8 @@ await inv('debug_inject_fault', { point: 'executor_panic', param: 0 });
 ### M4-FE-07 平台能力表在窗口获得焦点时刷新
 
 - **步骤**：
-  1. 在 CB-07 的占用期间，执行失败的 `zzp` 之后，先不切回 Quicker Text，等 5 秒。
-  2. 然后单击 Quicker Text 窗口让它获得焦点，看「平台能力」表。
+  1. 在 CB-07 的占用期间，执行失败的 `zzp` 之后，先不切回 Quicktext，等 5 秒。
+  2. 然后单击 Quicktext 窗口让它获得焦点，看「平台能力」表。
   3. 如果没有变化，点「刷新状态」。
 - **预期结果**：窗口获得焦点后，平台能力表更新为粘贴类「降级」。
 - **通过标准**：窗口获得焦点或点「刷新状态」后，平台能力表与引擎状态一致。

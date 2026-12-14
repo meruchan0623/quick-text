@@ -1,16 +1,16 @@
-# Quicker Text 0.3.1 的许可证说明与源码获取
+# Quicktext 0.3.1 的许可证说明与源码获取
 
 状态：草稿，2026-10-22。已核对的内容直接写出；需要维护者对照已发布的 0.3.1 文件确认的内容标为【待核实】，核实后删去标记，再把全文贴到 0.3.1 的发布页面（或随发布页面提供链接）。这份文档不是法律意见。
 
 ## 适用范围
 
-Quicker Text 0.3.1，即已经发布的 Windows x64 绿色包 `Quicker-Text-0.3.1-Windows-x64-Portable.zip`，以及用同一份源码构建的其他交付物【待核实：0.3.1 是否另发过单文件 exe 或安装包】。
+Quicktext 0.3.1，即已经发布的 Windows x64 绿色包 `Quicker-Text-0.3.1-Windows-x64-Portable.zip`，以及用同一份源码构建的其他交付物【待核实：0.3.1 是否另发过单文件 exe 或安装包】。
 
 0.4.0 起的发布按 [发布清单](release-checklist.md) 的许可证核对项执行，每个发布都附带 GPL 全文、第三方声明、第三方版权与许可证文字（`THIRD-PARTY-LICENSES.txt`）、`Quicker-Text-<版本>-Source.zip` 和依赖源码包 `Quicker-Text-<版本>-Source-deps.zip`；本文只处理已经发出去的 0.3.1。
 
 ## 许可证声明
 
-Quicker Text 0.3.1 的整个项目，包括自研代码和静态纳入的第三方 GPL 原生组件，按 GNU 通用公共许可证第 3 版或（由你选择）更新版本，即 GPL-3.0-or-later 授权与分发。许可证全文见仓库根目录的 [LICENSE](../LICENSE)。
+Quicktext 0.3.1 的整个项目，包括自研代码和静态纳入的第三方 GPL 原生组件，按 GNU 通用公共许可证第 3 版或（由你选择）更新版本，即 GPL-3.0-or-later 授权与分发。许可证全文见仓库根目录的 [LICENSE](../LICENSE)。
 
 依据：
 
