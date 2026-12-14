@@ -42,6 +42,8 @@ pub struct AppState {
     auto_listen_on_start: bool,
     /// `prefs.json` `app.candidate_hint`; written by `set_candidate_hint`.
     candidate_hint: crate::commands::settings::CandidateHint,
+    app_version: String,
+    last_seen_tutorial_version: Option<String>,
     engine_detail: serde_json::Value,
     platform: String,
     startup_problems: Vec<StartupProblem>,
@@ -59,6 +61,7 @@ pub struct StateParts {
     capabilities: Vec<Capability>,
     auto_listen_on_start: bool,
     candidate_hint: crate::commands::settings::CandidateHint,
+    last_seen_tutorial_version: Option<String>,
     startup_problems: Vec<StartupProblem>,
     safe_mode: Option<SafeModeReason>,
     health: HealthSnapshot,
@@ -77,6 +80,8 @@ impl StateParts {
             autostart: autostart::is_enabled(),
             auto_listen_on_start: self.auto_listen_on_start,
             candidate_hint: self.candidate_hint,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            last_seen_tutorial_version: self.last_seen_tutorial_version,
             engine_detail: quicker_platform::input_status(),
             platform: PLATFORM.into(),
             startup_problems: self.startup_problems,
@@ -111,6 +116,7 @@ impl Store {
             capabilities: capabilities(&health),
             auto_listen_on_start: app_prefs.auto_listen_on_start,
             candidate_hint: (&app_prefs.candidate_hint).into(),
+            last_seen_tutorial_version: app_prefs.last_seen_tutorial_version.clone(),
             startup_problems: self.startup_problems().to_vec(),
             safe_mode: self.safe_mode(),
             health,
@@ -173,11 +179,15 @@ mod tests {
         let mut store = Store::load(dir.clone());
         let state = serde_json::to_value(store.state()).unwrap();
         assert_eq!(state["auto_listen_on_start"], true);
+        assert_eq!(state["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(state["last_seen_tutorial_version"], serde_json::Value::Null);
         let mut next_prefs = store.app_prefs().clone();
         next_prefs.auto_listen_on_start = false;
+        next_prefs.last_seen_tutorial_version = Some("0.7.3".into());
         store.set_app_prefs(next_prefs);
         let state = serde_json::to_value(store.state()).unwrap();
         assert_eq!(state["auto_listen_on_start"], false);
+        assert_eq!(state["last_seen_tutorial_version"], "0.7.3");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -117,6 +117,48 @@ fn write_candidate_hint(
     Ok(stored)
 }
 
+/// Records the app version whose update tutorial the user saw or dismissed.
+/// Allowed in safe mode, like `set_auto_listen` and `set_candidate_hint`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn set_tutorial_seen_version(
+    version: String,
+    store: State<Managed>,
+) -> Result<String, CommandError> {
+    write_tutorial_seen_version(&store, version)
+}
+
+fn write_tutorial_seen_version(store: &Managed, version: String) -> Result<String, CommandError> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return Err(CommandError::validation(vec![
+            quicker_domain::Diagnostic::error(
+                "tutorial_version_invalid",
+                "教程版本号不能为空且不得超过 64 个字符",
+                quicker_domain::SourceSpan::default(),
+            )
+            .at("last_seen_tutorial_version"),
+        ]));
+    }
+    let dir = store.lock().dir().to_path_buf();
+    let mut updated = None;
+    let changed = prefs::update_prefs(&dir, |prefs| {
+        let changed = prefs.app.last_seen_tutorial_version.as_deref() != Some(trimmed);
+        prefs.app.last_seen_tutorial_version = Some(trimmed.to_string());
+        updated = Some(prefs.app.clone());
+        changed
+    })?;
+    if let Some(app_prefs) = updated {
+        store.lock().set_app_prefs(app_prefs);
+    }
+    tracing::info!(
+        event = "prefs.tutorial_seen",
+        version = trimmed,
+        changed,
+        "tutorial seen version set"
+    );
+    Ok(trimmed.to_string())
+}
+
 /// 「预览效果」: shows the hint window once with sample rules.
 #[tauri::command]
 pub fn preview_candidate_hint(hint: State<HintControl>) {
@@ -202,6 +244,36 @@ mod tests {
         );
         assert!(!write_auto_listen(&store, false).unwrap());
         assert!(!prefs::auto_listen_on_start(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_tutorial_seen_version_validates_caches_and_works_in_safe_mode() {
+        let dir = temp_dir();
+        std::fs::write(dir.join("active.json"), b"{").unwrap();
+        let store = Managed::new(Store::load(dir.clone()));
+        assert!(store.lock().safe_mode().is_some());
+        assert!(write_tutorial_seen_version(&store, "   ".into()).is_err());
+        assert!(write_tutorial_seen_version(&store, "x".repeat(65)).is_err());
+
+        let saved = write_tutorial_seen_version(&store, " 0.7.3 ".into()).unwrap();
+        assert_eq!(saved, "0.7.3");
+        assert_eq!(
+            store
+                .lock()
+                .app_prefs()
+                .last_seen_tutorial_version
+                .as_deref(),
+            Some("0.7.3")
+        );
+        assert_eq!(
+            prefs::load_prefs(&dir)
+                .unwrap()
+                .app
+                .last_seen_tutorial_version
+                .as_deref(),
+            Some("0.7.3")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

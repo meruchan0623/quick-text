@@ -179,6 +179,7 @@ fn main() {
             commands::settings::set_autostart,
             commands::settings::set_auto_listen,
             commands::settings::set_candidate_hint,
+            commands::settings::set_tutorial_seen_version,
             commands::settings::preview_candidate_hint,
             commands::settings::candidate_hint_measured,
             commands::rules::preview_file,

@@ -1,0 +1,313 @@
+/* Full-window 1:1 tutorial stage aligned with the Tauri window, reusing real app styles */
+
+dialog.overlay.tutorial-fullscreen {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  width: 100vw;
+  height: 100vh;
+  max-width: 100vw;
+  max-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  backdrop-filter: none;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: stretch;
+  overflow: hidden;
+}
+
+dialog.overlay.tutorial-fullscreen::backdrop {
+  background: transparent;
+  backdrop-filter: none;
+}
+
+.app.tutorial-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+}
+
+/* Soft spotlight dimming without blocking pointer interactions on real controls */
+.tutorial-stage.has-spotlight header > *:not([data-tutorial-role]):not(:has([data-tutorial-role])),
+.tutorial-stage.has-spotlight
+  .workspace
+  > *:not([data-tutorial-role]):not(:has([data-tutorial-role])),
+.tutorial-stage.has-spotlight .panel > *:not([data-tutorial-role]):not(:has([data-tutorial-role])),
+.tutorial-stage.has-spotlight
+  .settings
+  > *:not([data-tutorial-role]):not(:has([data-tutorial-role])),
+.tutorial-stage.has-spotlight footer {
+  opacity: 0.45;
+  transition: opacity 0.18s ease;
+}
+
+.tutorial-stage.has-spotlight [data-tutorial-role='primary'],
+.tutorial-stage.has-spotlight [data-tutorial-role='related'] {
+  opacity: 1;
+}
+
+[data-tutorial-role='primary'] {
+  position: relative;
+  z-index: 6;
+  border-radius: var(--radius-sm);
+  box-shadow:
+    0 0 0 2.5px var(--accent),
+    0 0 0 6px color-mix(in srgb, var(--accent-bright) 24%, transparent);
+  animation: tutorial-pulse 2.2s ease-in-out infinite;
+}
+
+[data-tutorial-role='related'] {
+  position: relative;
+  z-index: 4;
+  border-radius: var(--radius-sm);
+  outline: 1.5px dashed var(--accent-bright);
+  outline-offset: 2px;
+}
+
+@keyframes tutorial-pulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2.5px var(--accent),
+      0 0 0 6px color-mix(in srgb, var(--accent-bright) 24%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 2.5px var(--accent),
+      0 0 0 9px color-mix(in srgb, var(--accent-bright) 12%, transparent);
+  }
+}
+
+/* Step 5: Live personal-rule preview strip inside the real Team Phrases panel */
+.tutorial-mine-sync-strip {
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tutorial-mine-sync-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.tutorial-mine-sync-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tutorial-mine-sync-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+/* Floating popover with embedded navigation controls */
+.tutorial-popover {
+  position: absolute;
+  z-index: 40;
+  width: 344px;
+  max-width: calc(100% - 24px);
+  background: var(--surface);
+  border: 1.5px solid var(--accent);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition:
+    left 0.2s ease,
+    top 0.2s ease;
+}
+
+.tutorial-popover-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.tutorial-popover-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tutorial-popover-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tutorial-mode-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+}
+
+.tutorial-full-switch {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  min-height: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.tutorial-close-x {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tutorial-close-x:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.tutorial-popover-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.tutorial-popover-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.tutorial-popover-note {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.tutorial-feedback {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tutorial-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.tutorial-popover-actions button {
+  min-height: 24px;
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.tutorial-popover-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tutorial-arrow {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--surface);
+  border: 1.5px solid var(--accent);
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.tutorial-arrow[data-side='top'] {
+  top: -7px;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+.tutorial-arrow[data-side='bottom'] {
+  bottom: -7px;
+  border-left: 0;
+  border-top: 0;
+}
+
+.tutorial-arrow[data-side='left'] {
+  left: -7px;
+  border-right: 0;
+  border-top: 0;
+}
+
+.tutorial-arrow[data-side='right'] {
+  right: -7px;
+  border-left: 0;
+  border-bottom: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tutorial-popover,
+  .tutorial-stage.has-spotlight header > *,
+  .tutorial-stage.has-spotlight .workspace > *,
+  .tutorial-stage.has-spotlight .panel > *,
+  .tutorial-stage.has-spotlight .settings > *,
+  .tutorial-stage.has-spotlight footer {
+    transition: none;
+  }
+  [data-tutorial-role='primary'] {
+    animation: none;
+  }
+}

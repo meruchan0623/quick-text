@@ -66,6 +66,14 @@ pub struct AppPrefs {
     /// while it is the default, so a file without it is written back unchanged.
     #[serde(skip_serializing_if = "CandidateHintPrefs::is_default")]
     pub candidate_hint: CandidateHintPrefs,
+    /// Last app version whose update tutorial the user saw/dismissed.
+    /// Leniently deserialized: non-string values fall back to `None` and log `store.prefs_invalid`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_tutorial_version"
+    )]
+    pub last_seen_tutorial_version: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -78,7 +86,22 @@ impl Default for AppPrefs {
             clipboard: ClipboardPrefs::default(),
             cloud: None,
             candidate_hint: CandidateHintPrefs::default(),
+            last_seen_tutorial_version: None,
             extra: Map::new(),
+        }
+    }
+}
+
+fn deserialize_optional_tutorial_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        other => {
+            invalid("app.last_seen_tutorial_version", &other, "wrong_type");
+            Ok(None)
         }
     }
 }
@@ -764,6 +787,33 @@ mod tests {
         save_prefs(&dir, &prefs).unwrap();
         assert_eq!(load_prefs(&dir).unwrap(), prefs);
         assert!(!dir.join("prefs.json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn last_seen_tutorial_version_is_lenient() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(FILE),
+            br#"{"app":{"last_seen_tutorial_version":123,"auto_listen_on_start":false}}"#,
+        )
+        .unwrap();
+        let prefs = load_prefs(&dir).unwrap();
+        assert_eq!(prefs.app.last_seen_tutorial_version, None);
+        assert!(!prefs.app.auto_listen_on_start);
+        assert!(quarantined(&dir).is_empty());
+
+        fs::write(
+            dir.join(FILE),
+            br#"{"app":{"last_seen_tutorial_version":"0.7.3"}}"#,
+        )
+        .unwrap();
+        let prefs = load_prefs(&dir).unwrap();
+        assert_eq!(
+            prefs.app.last_seen_tutorial_version.as_deref(),
+            Some("0.7.3")
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

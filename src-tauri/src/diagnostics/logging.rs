@@ -133,6 +133,7 @@
 //! | `permissions.settings_failed` | warn | System Settings could not be opened at the privacy pane at launch; error |
 //! | `prefs.auto_listen` | info | `set_auto_listen`; `enabled` and whether it `changed` |
 //! | `prefs.candidate_hint` | info | `set_candidate_hint`; `enabled` and `duration_ms` |
+//! | `prefs.tutorial_seen` | info | `set_tutorial_seen_version`; `version` and whether it `changed` |
 //! | `rawinput.rebuild_skipped` | info | a RawInput detector rebuild was skipped: the engine is shutting down |
 //! | `rawinput.closed` | info | the RawInput window closed; whether the close was `expected` |
 //! | `rawinput.dropped_busy` | debug | a RawInput-only match was dropped because the executor was busy; it goes to the execution history |
@@ -219,7 +220,6 @@
 //! | `supervisor.tick_skipped` | warn | a supervisor tick was skipped: the state machine is busy (once per busy stretch) |
 //! | `tray.resume_refused` | info | the tray's resume was refused; the command error (the user is notified) |
 //! | `tray.notify_failed` | warn | a desktop notification was not shown; error |
-//! | `tray.notify_start_failed` | warn | the run-notification thread did not start; run notifications are off |
 //! | `ui.metric` | info / debug | `report_metric`; whitelisted name and value (first paint at info, event lag at debug) |
 //! | `autoupdate.enabled` | info | background auto-update is on (src/autoupdate.rs); the channel |
 //! | `autoupdate.disabled` | info/warn | no update channel (local build) or no public key in this build |

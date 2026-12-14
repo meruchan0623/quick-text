@@ -525,7 +525,7 @@ describe('team phrases (docs/cloud-phrases.md §5)', () => {
       enabled: true,
       base_url: 'https://cs.example.com',
       has_key: true,
-      auto_sync_minutes: 30,
+      auto_sync_minutes: 2,
     });
     expect(state.settings).not.toHaveProperty('key');
     expect(state.status).toMatchObject({ revision: 12, unreadable_count: 1, last_error: null });
@@ -765,5 +765,24 @@ describe('team phrases (docs/cloud-phrases.md §5)', () => {
       'mock-cloud-4',
       'mock-cloud-5',
     ]);
+  });
+
+  it('supports tutorial seen version state and set_tutorial_seen_version', async () => {
+    const due = new MockBackend({ tutorial: 'due' });
+    const dueState = (await due.handle('load_state')) as Record<string, unknown>;
+    expect(dueState.app_version).toBe('0.3.1');
+    expect(dueState.last_seen_tutorial_version).toBeNull();
+
+    expect(await due.handle('set_tutorial_seen_version', { version: '0.3.1' })).toBe('0.3.1');
+    const seenState = (await due.handle('load_state')) as Record<string, unknown>;
+    expect(seenState.last_seen_tutorial_version).toBe('0.3.1');
+
+    await expect(due.handle('set_tutorial_seen_version', { version: '' })).rejects.toMatchObject({
+      code: 'validation',
+    });
+
+    const seenByDefault = new MockBackend();
+    const defaultState = (await seenByDefault.handle('load_state')) as Record<string, unknown>;
+    expect(defaultState.last_seen_tutorial_version).toBe('0.3.1');
   });
 });

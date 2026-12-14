@@ -138,6 +138,11 @@ export interface MockOptions {
   update?: 'available' | 'none' | 'error';
   /** Delay between two download progress events, in ms. Default 0. */
   updateDelayMs?: number;
+  /**
+   * Version-update interactive tutorial state: `seen` (already seen current version, default)
+   * or `due` (last seen is null, so tutorial auto-opens).
+   */
+  tutorial?: 'seen' | 'due';
 }
 
 /** The version the mock backend reports as running (`check_update.current`). */
@@ -496,7 +501,9 @@ export class MockBackend {
   /** S-09 `auto_listen_on_start`; a 0.3 backend has no such setting. */
   autoListen = false;
   /** Beginner typing hint (`app.candidate_hint`). */
-  candidateHint = { enabled: true, duration_ms: 2000 };
+  candidateHint = { enabled: true, duration_ms: 3000 };
+  /** Last tutorial version seen by the user (`app.last_seen_tutorial_version`). */
+  lastSeenTutorialVersion: string | null = MOCK_APP_VERSION;
   recording = false;
   /** Team phrase sync settings (`app.cloud`). */
   cloudPrefs: MockCloudPrefs;
@@ -539,7 +546,9 @@ export class MockBackend {
       cloudDelayMs: options.cloudDelayMs ?? 0,
       update: options.update ?? 'available',
       updateDelayMs: options.updateDelayMs ?? 0,
+      tutorial: options.tutorial ?? 'seen',
     };
+    this.lastSeenTutorialVersion = this.options.tutorial === 'due' ? null : MOCK_APP_VERSION;
     this.runningApps =
       this.options.platform === 'macos'
         ? [
@@ -1055,6 +1064,30 @@ export class MockBackend {
     // There is no hint window in the browser preview.
     preview_candidate_hint: () => null,
     candidate_hint_measured: () => null,
+    // Tutorial seen version: prefs, allowed in safe mode (src-tauri commands/settings.rs).
+    set_tutorial_seen_version: (args) => {
+      const version = typeof args.version === 'string' ? args.version.trim() : '';
+      if (version === '' || Array.from(version).length > 64) {
+        this.#fail(
+          {
+            code: 'validation',
+            detail: {
+              diagnostics: [
+                {
+                  code: 'tutorial_seen_version',
+                  message: '版本号不能为空且不能超过 64 个字符',
+                  path: 'version',
+                  severity: 'error',
+                },
+              ],
+            },
+          },
+          '',
+        );
+      }
+      this.lastSeenTutorialVersion = version;
+      return version;
+    },
     // Team phrases (docs/cloud-phrases.md §5); prefs too, so not refused in safe mode here.
     get_cloud_state: () => this.#cloudState(),
     set_cloud_settings: (args) => {
@@ -1290,6 +1323,8 @@ export class MockBackend {
       engine_state: clone(this.engine),
       startup_problems: clone(this.problems),
       safe_mode: this.safeMode,
+      app_version: MOCK_APP_VERSION,
+      last_seen_tutorial_version: this.lastSeenTutorialVersion,
     };
   }
 
@@ -1711,6 +1746,8 @@ export function mockOptionsFromQuery(search: string): MockOptions {
   if (cloud === 'off' || cloud === 'sample' || cloud === 'error') options.cloud = cloud;
   const update = q.get('mock-update');
   if (update === 'available' || update === 'none' || update === 'error') options.update = update;
+  const tutorial = q.get('mock-tutorial');
+  if (tutorial === 'seen' || tutorial === 'due') options.tutorial = tutorial;
   return options;
 }
 

@@ -4826,6 +4826,30 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     expect(container.textContent).not.toContain('团队话术同步');
   });
 });
+  it('auto-opens UpdateTutorial when tutorial is due and supports manual reopen from settings', async () => {
+    localStorage.removeItem('quicktext.tutorial.seen-version');
+    const mounted = await mount({ tutorial: 'due' });
+    const { backend, container } = mounted;
+    await waitFor(mounted, () =>
+      expect(container.querySelector('dialog[aria-label="交互式使用教程"]')).not.toBeNull(),
+    );
+    await clickIn(mounted, container.querySelector('dialog[aria-label="交互式使用教程"]'), '跳过');
+    await waitFor(mounted, () =>
+      expect(container.querySelector('dialog[aria-label="交互式使用教程"]')).toBeNull(),
+    );
+    expect(callsOf(backend, 'set_tutorial_seen_version').map((c) => c.args)).toEqual([
+      { version: '0.3.1' },
+    ]);
+
+    await showSettings(mounted);
+    const tutorialBtn = container.querySelector('.settings-head .settings-tutorial-btn');
+    expect(tutorialBtn?.textContent.trim()).toBe('查看交互教程');
+    expect(container.querySelector('.hint-card')?.textContent).not.toContain('查看交互教程');
+    await click(mounted, '查看交互教程');
+    await waitFor(mounted, () =>
+      expect(container.querySelector('dialog[aria-label="交互式使用教程"]')).not.toBeNull(),
+    );
+  });
   it('opens Playground as a popover under its header button, stays open on inside clicks, and closes on toggle or outside clicks', async () => {
     const mounted = await mount();
     const { container } = mounted;

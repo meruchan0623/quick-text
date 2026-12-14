@@ -57,6 +57,10 @@ export interface State extends Data {
   candidate_hint?: CandidateHint;
   /** Absent on a 0.3 backend. */
   safe_mode?: SafeModeReason | null;
+  /** Running app version from backend (`env!("CARGO_PKG_VERSION")`); absent on older backends. */
+  app_version?: string;
+  /** Last tutorial version acknowledged by the user (`prefs.json`); absent on older backends. */
+  last_seen_tutorial_version?: string | null;
 }
 export const emptyConfig = (): Config => ({
   version: 1,

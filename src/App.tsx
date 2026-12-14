@@ -37,6 +37,12 @@ import { LinesInput } from './LinesInput';
 import BlacklistPicker from './BlacklistPicker';
 import CandidateHintSection from './CandidateHintSection';
 import Playground, { type PlaygroundEntry } from './Playground';
+import UpdateTutorial from './UpdateTutorial';
+import {
+  readFallbackSeenVersion,
+  shouldAutoOpenTutorial,
+  writeFallbackSeenVersion,
+} from './lib/tutorial';
 import { isCandidateHint } from './lib/hint';
 import {
   addGroupCounts,
@@ -150,6 +156,8 @@ export default function App({
   const deferredSearch = useDeferredValue(search);
   const tableWrapRef = useRef<HTMLDivElement>(null);
   const playgroundAnchorRef = useRef<HTMLDivElement>(null);
+  const [tutorialMode, setTutorialMode] = useState<'auto' | 'manual' | null>(null);
+  const [dismissedTutorialVersion, setDismissedTutorialVersion] = useState<string | null>(null);
   // The import's save in flight, from 「确认导入并生效」 until it is done or failed: its dialog
   // cannot be closed meanwhile (review C10, see there).
   const [importing, setImporting] = useState(false);
@@ -843,40 +851,64 @@ export default function App({
   const selectedMappingIds = effectiveSelected
     .filter((id) => id.startsWith(MAP_KEY_PREFIX))
     .map((id) => id.slice(MAP_KEY_PREFIX.length));
-  const needle = search.toLowerCase();
+  const needle = deferredSearch.toLowerCase();
   type MineRow =
     | { kind: 'personal'; key: string; abbr: string; rule: Rule }
     | { kind: 'mapping'; key: string; abbr: string; row: CloudMappingRow };
-  const rows: MineRow[] = [
-    ...readable
-      .filter(
-        (r) =>
-          (group === '全部' || groupKey(r.group) === group) &&
-          ruleSearchText(r).toLowerCase().includes(needle),
-      )
-      .map((rule): MineRow => ({
-        kind: 'personal',
-        key: rule.id,
-        abbr: rule.match.value,
-        rule,
-      })),
-    ...mappingRows
-      .filter(
-        (row) =>
-          (group === '全部' || groupKey(row.entry.mapping.group) === group) &&
-          mappingSearchText(row).toLowerCase().includes(needle),
-      )
-      .map((row): MineRow => ({
-        kind: 'mapping',
-        key: mapKey(row.entry.mapping.cloud_id),
-        abbr: row.entry.mapping.match_value,
-        row,
-      })),
-  ].sort((a, b) => a.abbr.localeCompare(b.abbr));
+  const rows: MineRow[] = useMemo(
+    () =>
+      [
+        ...readable
+          .filter(
+            (r) =>
+              (group === '全部' || groupKey(r.group) === group) &&
+              (needle === '' || (precomputedSearch.get(r.id) ?? '').includes(needle)),
+          )
+          .map((rule): MineRow => ({
+            kind: 'personal',
+            key: rule.id,
+            abbr: rule.match.value,
+            rule,
+          })),
+        ...mappingRows
+          .filter(
+            (row) =>
+              (group === '全部' || groupKey(row.entry.mapping.group) === group) &&
+              (needle === '' ||
+                (mappingSearch.get(row.entry.mapping.cloud_id) ?? '').includes(needle)),
+          )
+          .map((row): MineRow => ({
+            kind: 'mapping',
+            key: mapKey(row.entry.mapping.cloud_id),
+            abbr: row.entry.mapping.match_value,
+            row,
+          })),
+      ].sort((a, b) => a.abbr.localeCompare(b.abbr)),
+    [readable, mappingRows, group, needle, precomputedSearch, mappingSearch],
+  );
+  const rowWindow = useRowWindow(rows.length, tableWrapRef, {
+    rowHeight: 34,
+    overscan: 16,
+    threshold: 200,
+  });
   const unreadableRows =
     group === '全部'
       ? unreadable.filter((u) => `无法读取的规则 ${u.id ?? ''}`.toLowerCase().includes(needle))
       : [];
+
+  const appVersion = typeof state?.app_version === 'string' ? state.app_version.trim() : '';
+  const autoTutorialOpen =
+    tutorialMode === null &&
+    appVersion !== '' &&
+    dismissedTutorialVersion !== appVersion &&
+    shouldAutoOpenTutorial({
+      ready,
+      safeMode,
+      hasOpenModal: Boolean(editing || editingMappingId !== null || dialog),
+      appVersion,
+      lastSeenVersion: state?.last_seen_tutorial_version,
+    });
+  const activeTutorialMode = tutorialMode ?? (autoTutorialOpen ? 'auto' : null);
   // Diagnostics refer to the whole config; split out the ones about the rule being edited.
   const indexOfRule = (id: string) => config.rules.findIndex((r) => isRule(r) && r.id === id);
   const editingFound = editing ? indexOfRule(editing.id) : -1;
@@ -1774,6 +1806,11 @@ export default function App({
               {localDirty && <span className="revision">参数有未保存修改</span>}
               <button
                 type="button"
+                className="settings-tutorial-btn"
+                onClick={() => setTutorialMode('manual')}
+              >
+                查看交互教程
+              </button>
             </div>
             {platform === 'macos' && (
               <p className="muted">
@@ -2313,6 +2350,36 @@ export default function App({
             setEditingMappingId(null);
           }}
           onClose={() => setEditingMappingId(null)}
+        />
+      )}
+      {activeTutorialMode !== null && (
+        <UpdateTutorial
+          open
+          mode={activeTutorialMode}
+          appVersion={appVersion || '0.7.3'}
+          lastSeenVersion={
+            typeof state?.last_seen_tutorial_version === 'string'
+              ? state.last_seen_tutorial_version
+              : readFallbackSeenVersion()
+          }
+          platform={platform}
+          cloudSubscribed={Boolean(cloud.state?.settings.enabled)}
+          onClose={(markSeen) => {
+            setTutorialMode(null);
+            if (appVersion) setDismissedTutorialVersion(appVersion);
+            if (markSeen && appVersion) {
+              writeFallbackSeenVersion(appVersion);
+              void call<string>('set_tutorial_seen_version', { version: appVersion })
+                .then((saved) => {
+                  setState((prev) =>
+                    prev ? { ...prev, last_seen_tutorial_version: saved } : prev,
+                  );
+                })
+                .catch(() => {
+                  // Fallback already persisted to localStorage.
+                });
+            }
+          }}
         />
       )}
       {askDialog}
