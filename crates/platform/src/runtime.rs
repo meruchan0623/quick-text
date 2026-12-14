@@ -1499,12 +1499,19 @@ mod tests {
     /// Health, and the last values delivered are the runtime's final ones.
     #[test]
     fn health_and_state_are_delivered_from_one_version() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
         use HealthState::{Healthy, Recovering};
         let (runtime, _) = runtime();
         let mismatches = Arc::new(Mutex::new(Vec::<String>::new()));
         let events = Arc::new(Mutex::new(Vec::<EngineEvent>::new()));
+        let delivered_states = Arc::new(AtomicUsize::new(0));
         {
-            let (mismatches, events) = (Arc::clone(&mismatches), Arc::clone(&events));
+            let (mismatches, events, delivered_states) = (
+                Arc::clone(&mismatches),
+                Arc::clone(&events),
+                Arc::clone(&delivered_states),
+            );
             let last_health = Mutex::new(HealthSnapshot::default());
             runtime.subscribe(Box::new(move |event| {
                 match &event {
@@ -1516,6 +1523,7 @@ mod tests {
                         {
                             mismatches.lock().push(format!("{health:?} {state:?}"));
                         }
+                        delivered_states.fetch_add(1, Ordering::Relaxed);
                     }
                     EngineEvent::Execution(_) => {}
                 }
@@ -1523,22 +1531,44 @@ mod tests {
                 std::thread::sleep(Duration::from_micros(200));
             }));
         }
+        let deadline = Instant::now() + Duration::from_secs(2);
         let mut workers: Vec<_> = [(Recovering, Healthy), (Healthy, Recovering)]
             .into_iter()
             .map(|(even, odd)| {
                 let runtime = Arc::clone(&runtime);
+                let delivered_states = Arc::clone(&delivered_states);
                 std::thread::spawn(move || {
-                    for i in 0..2000 {
-                        runtime.publish_health(snapshot(if i % 2 == 0 { even } else { odd }));
+                    let mut i = 0usize;
+                    while i < 2000
+                        || (delivered_states.load(Ordering::Relaxed) < 2
+                            && Instant::now() < deadline)
+                    {
+                        runtime.publish_health(snapshot(if i.is_multiple_of(2) {
+                            even
+                        } else {
+                            odd
+                        }));
+                        if i >= 2000 {
+                            std::thread::yield_now();
+                        }
+                        i += 1;
                     }
                 })
             })
             .collect();
         workers.push({
             let runtime = Arc::clone(&runtime);
+            let delivered_states = Arc::clone(&delivered_states);
             std::thread::spawn(move || {
-                for i in 0..2000 {
-                    runtime.set_pause(PauseReasons::MANUAL, i % 2 == 0);
+                let mut i = 0usize;
+                while i < 2000
+                    || (delivered_states.load(Ordering::Relaxed) < 2 && Instant::now() < deadline)
+                {
+                    runtime.set_pause(PauseReasons::MANUAL, i.is_multiple_of(2));
+                    if i >= 2000 {
+                        std::thread::yield_now();
+                    }
+                    i += 1;
                 }
             })
         });
