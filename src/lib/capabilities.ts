@@ -135,8 +135,9 @@ export function choiceOffer(view: CapabilityView | null, current: boolean): Choi
 }
 
 /**
- * The only IME erasure method the platform runs, when it ignores the setting: the Windows input
- * backend always erases by Backspace, so its 「按 Esc 关闭选字框」 is not offered (S-16, R-07).
+ * The only IME erasure method the platform runs, when it ignores the setting: both Windows and
+ * macOS input backends always erase by Backspace, so 「按 Esc 关闭选字框」 is not offered there
+ * (S-16, R-07).
  */
 export const fixedImeErasure = (platform: string | null | undefined): string | null =>
-  platform === 'windows' ? 'backspace' : null;
+  platform === 'windows' || platform === 'macos' ? 'backspace' : null;

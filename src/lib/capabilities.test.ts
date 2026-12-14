@@ -188,9 +188,9 @@ describe('choiceOffer', () => {
 });
 
 describe('fixedImeErasure', () => {
-  it('is fixed to Backspace only on Windows', () => {
+  it('is fixed to Backspace on Windows and macOS', () => {
     expect(fixedImeErasure('windows')).toBe('backspace');
-    for (const platform of ['macos', 'linux', null, undefined])
-      expect(fixedImeErasure(platform)).toBeNull();
+    expect(fixedImeErasure('macos')).toBe('backspace');
+    for (const platform of ['linux', null, undefined]) expect(fixedImeErasure(platform)).toBeNull();
   });
 });

@@ -609,7 +609,7 @@ describe('rule list, editor and settings (F-04)', () => {
   });
 
   it.each(['windows', 'macos'] as const)(
-    'offers the Esc IME erasure only where it runs, and says macOS is experimental (S-16): %s',
+    'hides the Esc IME erasure where it does not run, and says macOS is experimental (S-16): %s',
     async (platform) => {
       const mounted = await mount({ platform });
       const { container } = mounted;
@@ -618,8 +618,8 @@ describe('rule list, editor and settings (F-04)', () => {
       });
       await showSettings(mounted);
       const settings = container.querySelector('.settings')?.textContent ?? '';
-      expect(settings.includes('按 Esc')).toBe(platform !== 'windows');
-      // Windows has nothing to choose, so nothing is shown there.
+      expect(settings.includes('按 Esc')).toBe(false);
+      // Neither Windows nor macOS offers an IME erasure choice.
       expect(settings.includes('按缩写长度退格删除')).toBe(false);
       expect(settings.includes('macOS 版功能均为实验性')).toBe(platform === 'macos');
       await showList(mounted);
@@ -632,7 +632,7 @@ describe('rule list, editor and settings (F-04)', () => {
   );
 
   it.each(['windows', 'macos'] as const)(
-    "keeps a rule's own IME erasure editable where it runs: %s",
+    "hides a rule's own IME erasure where the backend ignores it: %s",
     async (platform) => {
       const mounted = await mount({ platform }, (backend) => {
         (backend.active.rules[0] as { ime_erasure: string | null }).ime_erasure = 'backspace';
@@ -643,7 +643,7 @@ describe('rule list, editor and settings (F-04)', () => {
       });
       await click(mounted, '编辑');
       const editor = dialog(container, '编辑文本指令')?.textContent ?? '';
-      expect(editor.includes('如何清除输入法中的缩写')).toBe(platform !== 'windows');
+      expect(editor.includes('如何清除输入法中的缩写')).toBe(false);
     },
   );
 
@@ -3342,7 +3342,7 @@ describe('settings kept for rules that have them stay for the whole edit (Codex 
     expect((await save(mounted))?.action).toMatchObject({ syntax_variables: ['cliptext'] });
   });
 
-  it('keeps the regex switch, IME erasure and parameter while they are reset', async () => {
+  it('keeps the regex switch and parameter while they are reset, and preserves hidden IME erasure on macOS', async () => {
     const mounted = await editKept(
       rule(text, {
         match: { kind: 'regex', value: ';a-(\\d+)' },
@@ -3350,19 +3350,17 @@ describe('settings kept for rules that have them stay for the whole edit (Codex 
         parameter: { type: 'first_capture' },
       }),
     );
+    expect(selectOf(mounted, '如何清除输入法中的缩写')).toBeNull();
     await mounted.act(() => {
       regexBox(mounted)?.click();
     });
-    await pick(mounted, '如何清除输入法中的缩写', 'inherit');
     await pick(mounted, '传给操作的内容来自哪里', 'default_match');
     // Back to the defaults, and still on screen to be taken back.
     expect(regexBox(mounted)?.checked).toBe(false);
-    expect(selectOf(mounted, '如何清除输入法中的缩写')?.value).toBe('inherit');
     expect(selectOf(mounted, '传给操作的内容来自哪里')?.value).toBe('default_match');
     await mounted.act(() => {
       regexBox(mounted)?.click();
     });
-    await pick(mounted, '如何清除输入法中的缩写', 'backspace');
     await pick(mounted, '传给操作的内容来自哪里', 'first_capture');
     expect(await save(mounted)).toMatchObject({
       match: { kind: 'regex', value: ';a-(\\d+)' },
