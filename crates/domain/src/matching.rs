@@ -1,14 +1,76 @@
 use crate::*;
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
+
+#[derive(Clone)]
+struct CompiledLiteral {
+    raw: String,
+    char_count: usize,
+    folded_chars: Option<Vec<char>>,
+}
+
+impl CompiledLiteral {
+    fn new(raw: String, ignore_case: bool) -> Self {
+        let char_count = raw.chars().count();
+        let folded_chars = if ignore_case {
+            Some(raw.chars().flat_map(|c| c.to_lowercase()).collect())
+        } else {
+            None
+        };
+        Self {
+            raw,
+            char_count,
+            folded_chars,
+        }
+    }
+
+    /// Returns `(start_byte, matched_char_count)` when `input` ends with this literal.
+    fn match_suffix(&self, input: &str) -> Option<(usize, usize)> {
+        match &self.folded_chars {
+            None => {
+                if input.ends_with(&self.raw) {
+                    Some((input.len() - self.raw.len(), self.char_count))
+                } else {
+                    None
+                }
+            }
+            Some(folded) => {
+                let mut remaining = folded.len();
+                if remaining == 0 {
+                    return None;
+                }
+                let mut matched_chars = 0;
+                for (start, ch) in input.char_indices().rev() {
+                    matched_chars += 1;
+                    for fc in ch.to_lowercase().rev() {
+                        if remaining == 0 {
+                            return None;
+                        }
+                        remaining -= 1;
+                        if folded[remaining] != fc {
+                            return None;
+                        }
+                    }
+                    if remaining == 0 {
+                        return Some((start, matched_chars));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CompiledRule {
     pub rule: Rule,
     regex: Option<Regex>,
-    literal: Option<Regex>,
+    literal: Option<CompiledLiteral>,
+    pub(crate) lower_literal: Option<String>,
+    regex_set_slot: Option<usize>,
     order: usize,
 }
 /// The compiled patterns are built from the abbreviation, so they are redacted too (B-09).
@@ -20,7 +82,14 @@ impl fmt::Debug for CompiledRule {
         f.debug_struct("CompiledRule")
             .field("rule", &self.rule)
             .field("regex", &pattern(&self.regex))
-            .field("literal", &pattern(&self.literal))
+            .field(
+                "literal",
+                &self.literal.as_ref().map(|lit| Redacted(lit.raw.as_str())),
+            )
+            .field(
+                "lower_literal",
+                &self.lower_literal.as_deref().map(Redacted),
+            )
             .field("order", &self.order)
             .finish()
     }
@@ -82,6 +151,7 @@ impl PartialOrd for MatchPriority {
 pub struct CompiledConfig {
     pub config: Config,
     pub rules: Vec<CompiledRule>,
+    regex_set: Option<(RegexSet, Vec<usize>)>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchResult {
@@ -185,6 +255,14 @@ pub fn resolve_parameter(
     }
 }
 impl CompiledConfig {
+    /// Constructs a compiled configuration with no active rules (e.g. safe-mode fallback).
+    pub fn empty(config: Config) -> Self {
+        Self {
+            config,
+            rules: Vec::new(),
+            regex_set: None,
+        }
+    }
     pub fn match_input(
         &self,
         input: &str,
@@ -208,63 +286,55 @@ impl CompiledConfig {
             return None;
         }
         let mut matches: Vec<(MatchPriority, MatchResult)> = vec![];
+        let has_regex_set = self.regex_set.is_some();
         for compiled in &self.rules {
-            let rule = &compiled.rule;
-            match rule.trigger_mode {
-                TriggerMode::Immediate => {
-                    if terminator.is_some() {
+            if let Some(lit) = &compiled.literal {
+                if !self.trigger_matches(&compiled.rule, terminator) {
+                    continue;
+                }
+                let Some((start, erase_chars)) = lit.match_suffix(input) else {
+                    continue;
+                };
+                let matched_str = &input[start..];
+                if matched_str.is_empty() || !self.word_boundary_ok(&compiled.rule, input, start) {
+                    continue;
+                }
+                let matched = matched_str.to_string();
+                let captures = vec![Some(matched.clone())];
+                if let Some(m) = self.build_match_result(compiled, matched, captures, erase_chars) {
+                    matches.push(m);
+                }
+            } else if !has_regex_set {
+                if let Some(re) = &compiled.regex {
+                    if !self.trigger_matches(&compiled.rule, terminator) {
                         continue;
                     }
-                }
-                TriggerMode::Terminator => {
-                    let effective = rule
-                        .terminator
-                        .as_ref()
-                        .map(|t| &t.keys)
-                        .unwrap_or(&self.config.globals.terminators);
-                    if !terminator.is_some_and(|t| effective.iter().any(|x| x == t)) {
-                        continue;
+                    if let Some(m) = self.match_regex_rule(compiled, re, input) {
+                        matches.push(m);
                     }
                 }
             }
-            let re = compiled.regex.as_ref().or(compiled.literal.as_ref())?;
-            if let Some(caps) = re.captures(input) {
-                let full = caps.get(0)?;
-                if full.as_str().is_empty() {
-                    continue;
-                }
-                // Word boundary is based on configured separators, not Rust's Unicode regex boundary.
-                if rule.trigger_mode == TriggerMode::Terminator && full.start() > 0 {
-                    let before = input[..full.start()].chars().next_back()?;
-                    if !self.config.globals.word_separators.contains(before) {
+        }
+        if terminator.is_some() {
+            if let Some((set, indices)) = &self.regex_set {
+                for slot in set.matches(input).into_iter() {
+                    let compiled = indices
+                        .get(slot)
+                        .and_then(|&idx| self.rules.get(idx))
+                        .filter(|r| r.regex_set_slot == Some(slot))
+                        .or_else(|| self.rules.iter().find(|r| r.regex_set_slot == Some(slot)));
+                    let Some(compiled) = compiled else {
+                        continue;
+                    };
+                    if !self.trigger_matches(&compiled.rule, terminator) {
                         continue;
                     }
+                    if let Some(re) = &compiled.regex {
+                        if let Some(m) = self.match_regex_rule(compiled, re, input) {
+                            matches.push(m);
+                        }
+                    }
                 }
-                let captures: Vec<_> = (0..caps.len())
-                    .map(|i| caps.get(i).map(|s| s.as_str().to_string()))
-                    .collect();
-                let parameter = match resolve_parameter(&rule.parameter, full.as_str(), &captures) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                let erase_chars = full.as_str().chars().count();
-                matches.push((
-                    compiled.priority(),
-                    MatchResult {
-                        rule_id: rule.id.clone(),
-                        matched: full.as_str().into(),
-                        captures,
-                        erase_chars,
-                        parameter,
-                        consume_terminator: rule
-                            .terminator
-                            .as_ref()
-                            .map(|t| t.consume)
-                            .unwrap_or(true),
-                        revision: self.config.revision,
-                        tied_rule_ids: vec![],
-                    },
-                ));
             }
         }
         matches.sort_by_key(|(priority, _)| *priority);
@@ -275,6 +345,70 @@ impl CompiledConfig {
             .map(|(_, r)| r.rule_id)
             .collect();
         Some(result)
+    }
+    fn trigger_matches(&self, rule: &Rule, terminator: Option<&str>) -> bool {
+        match rule.trigger_mode {
+            TriggerMode::Immediate => terminator.is_none(),
+            TriggerMode::Terminator => {
+                let effective = rule
+                    .terminator
+                    .as_ref()
+                    .map(|t| &t.keys)
+                    .unwrap_or(&self.config.globals.terminators);
+                terminator.is_some_and(|t| effective.iter().any(|x| x == t))
+            }
+        }
+    }
+    fn word_boundary_ok(&self, rule: &Rule, input: &str, start: usize) -> bool {
+        // Word boundary is based on configured separators, not Rust's Unicode regex boundary.
+        if rule.trigger_mode == TriggerMode::Terminator && start > 0 {
+            let Some(before) = input[..start].chars().next_back() else {
+                return false;
+            };
+            self.config.globals.word_separators.contains(before)
+        } else {
+            true
+        }
+    }
+    fn match_regex_rule(
+        &self,
+        compiled: &CompiledRule,
+        re: &Regex,
+        input: &str,
+    ) -> Option<(MatchPriority, MatchResult)> {
+        let caps = re.captures(input)?;
+        let full = caps.get(0)?;
+        if full.as_str().is_empty() || !self.word_boundary_ok(&compiled.rule, input, full.start()) {
+            return None;
+        }
+        let captures: Vec<_> = (0..caps.len())
+            .map(|i| caps.get(i).map(|s| s.as_str().to_string()))
+            .collect();
+        let erase_chars = full.as_str().chars().count();
+        self.build_match_result(compiled, full.as_str().into(), captures, erase_chars)
+    }
+    fn build_match_result(
+        &self,
+        compiled: &CompiledRule,
+        matched: String,
+        captures: Vec<Option<String>>,
+        erase_chars: usize,
+    ) -> Option<(MatchPriority, MatchResult)> {
+        let rule = &compiled.rule;
+        let parameter = resolve_parameter(&rule.parameter, &matched, &captures).ok()?;
+        Some((
+            compiled.priority(),
+            MatchResult {
+                rule_id: rule.id.clone(),
+                matched,
+                captures,
+                erase_chars,
+                parameter,
+                consume_terminator: rule.terminator.as_ref().map(|t| t.consume).unwrap_or(true),
+                revision: self.config.revision,
+                tied_rule_ids: vec![],
+            },
+        ))
     }
     pub fn rule(&self, id: &str) -> Option<&Rule> {
         self.rules.iter().find(|r| r.rule.id == id).map(|r| &r.rule)
@@ -295,9 +429,11 @@ pub fn compile_config(config: &Config) -> Result<CompiledConfig, Vec<Diagnostic>
     if !errors.is_empty() {
         return Err(errors);
     }
+    let regex_set = build_regex_set(&mut rules);
     Ok(CompiledConfig {
         config: config.clone(),
         rules,
+        regex_set,
     })
 }
 /// Result of [`compile_config_lenient`].
@@ -337,14 +473,49 @@ pub fn compile_config_lenient(config: &Config) -> Result<LenientCompile, Vec<Dia
             }
         }
     }
+    let regex_set = build_regex_set(&mut rules);
     Ok(LenientCompile {
         compiled: CompiledConfig {
             config: config.clone(),
             rules,
+            regex_set,
         },
         skipped_rule_ids,
         diagnostics,
     })
+}
+
+fn build_regex_set(rules: &mut [CompiledRule]) -> Option<(RegexSet, Vec<usize>)> {
+    let mut patterns = Vec::new();
+    let mut indices = Vec::new();
+    for (idx, compiled) in rules.iter_mut().enumerate() {
+        if compiled.rule.match_spec.kind == MatchKind::Regex {
+            let pattern = if compiled.rule.ignore_case {
+                format!("(?i:(?:{}))$", compiled.rule.match_spec.value)
+            } else {
+                format!("(?:{})$", compiled.rule.match_spec.value)
+            };
+            compiled.regex_set_slot = Some(patterns.len());
+            patterns.push(pattern);
+            indices.push(idx);
+        }
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    let size_limit = 1_048_576usize.saturating_mul(patterns.len());
+    match RegexSetBuilder::new(&patterns)
+        .size_limit(size_limit)
+        .build()
+    {
+        Ok(set) => Some((set, indices)),
+        Err(_) => {
+            for compiled in rules.iter_mut() {
+                compiled.regex_set_slot = None;
+            }
+            None
+        }
+    }
 }
 /// Whether `rule` would be among the compiled rules when it is the first with its ID:
 /// enabled, with a nonempty ID, and compiling on its own.
@@ -438,41 +609,60 @@ fn compile_rule(
             &format!("{base}.terminator"),
         ));
     }
-    let pattern = match rule.match_spec.kind {
-        MatchKind::Literal => format!("{}$", regex::escape(&rule.match_spec.value)),
-        MatchKind::Regex => format!("(?:{})$", rule.match_spec.value),
-    };
-    let re = match RegexBuilder::new(&pattern)
-        .case_insensitive(rule.ignore_case)
-        .size_limit(1_048_576)
-        .build()
-    {
-        Ok(re) => re,
-        Err(_) => {
-            errors.push(diag(
-                "regex_unsupported",
-                "Invalid/unsupported Rust regex; .NET lookaround and backreferences need rewriting",
-                &format!("{base}.match.value"),
-            ));
-            return Err(errors);
+    let (regex, literal, lower_literal, captures_len) = match rule.match_spec.kind {
+        MatchKind::Literal => {
+            let lower = if rule.ignore_case {
+                Some(rule.match_spec.value.to_lowercase())
+            } else {
+                None
+            };
+            (
+                None,
+                Some(CompiledLiteral::new(
+                    rule.match_spec.value.clone(),
+                    rule.ignore_case,
+                )),
+                lower,
+                1,
+            )
+        }
+        MatchKind::Regex => {
+            let pattern = format!("(?:{})$", rule.match_spec.value);
+            let re = match RegexBuilder::new(&pattern)
+                .case_insensitive(rule.ignore_case)
+                .size_limit(1_048_576)
+                .build()
+            {
+                Ok(re) => re,
+                Err(_) => {
+                    errors.push(diag(
+                        "regex_unsupported",
+                        "Invalid/unsupported Rust regex; .NET lookaround and backreferences need rewriting",
+                        &format!("{base}.match.value"),
+                    ));
+                    return Err(errors);
+                }
+            };
+            if re.is_match("") {
+                errors.push(diag(
+                    "empty_match",
+                    "Regex must not match an empty input",
+                    &format!("{base}.match.value"),
+                ));
+            }
+            let captures_len = re.captures_len();
+            (Some(re), None, None, captures_len)
         }
     };
-    if re.is_match("") {
-        errors.push(diag(
-            "empty_match",
-            "Regex must not match an empty input",
-            &format!("{base}.match.value"),
-        ));
-    }
     match &rule.parameter {
-        ParameterSource::FirstCapture if re.captures_len() < 2 => errors.push(diag(
+        ParameterSource::FirstCapture if captures_len < 2 => errors.push(diag(
             "capture_missing",
             "First capture requires regex group 1",
             &format!("{base}.parameter"),
         )),
         ParameterSource::CaptureTemplate { template } => match capture_indices(template) {
             Ok(indices) => {
-                if indices.iter().any(|i| *i >= re.captures_len()) {
+                if indices.iter().any(|i| *i >= captures_len) {
                     errors.push(diag(
                         "capture_missing",
                         "Template references a nonexistent capture",
@@ -495,10 +685,6 @@ fn compile_rule(
         );
         errors.push(d);
     }
-    let (regex, literal) = match rule.match_spec.kind {
-        MatchKind::Regex => (Some(re), None),
-        MatchKind::Literal => (None, Some(re)),
-    };
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -506,6 +692,8 @@ fn compile_rule(
         rule: rule.clone(),
         regex,
         literal,
+        lower_literal,
+        regex_set_slot: None,
         order,
     }))
 }
@@ -810,4 +998,188 @@ pub fn validate_plan(plan: &ActionPlan) -> Vec<Diagnostic> {
         ));
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn literal_rule(id: &str, value: &str, ignore_case: bool) -> Rule {
+        Rule {
+            id: id.into(),
+            enabled: true,
+            ignore_case,
+            trigger_mode: TriggerMode::Terminator,
+            match_spec: MatchSpec {
+                kind: MatchKind::Literal,
+                value: value.into(),
+            },
+            action: Action::Text {
+                method: OutputMethod::default(),
+                source: ContentSource::Inline {
+                    value: "out".into(),
+                },
+            },
+            ..Rule::default()
+        }
+    }
+
+    fn regex_rule(id: &str, value: &str, ignore_case: bool) -> Rule {
+        Rule {
+            id: id.into(),
+            enabled: true,
+            ignore_case,
+            trigger_mode: TriggerMode::Terminator,
+            match_spec: MatchSpec {
+                kind: MatchKind::Regex,
+                value: value.into(),
+            },
+            parameter: ParameterSource::FirstCapture,
+            action: Action::Text {
+                method: OutputMethod::default(),
+                source: ContentSource::Inline {
+                    value: "out".into(),
+                },
+            },
+            ..Rule::default()
+        }
+    }
+
+    fn fg() -> ForegroundContext {
+        ForegroundContext {
+            platform: Platform::Windows,
+            process: "notepad.exe".into(),
+            bundle_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn literal_case_sensitive_and_word_boundary() {
+        let compiled = compile_config(&Config {
+            rules: vec![literal_rule("r1", "sig", false)],
+            ..Config::default()
+        })
+        .unwrap();
+
+        let hit = compiled
+            .match_input("hello sig", Some("space"), &fg())
+            .unwrap();
+        assert_eq!(hit.rule_id, "r1");
+        assert_eq!(hit.matched, "sig");
+        assert_eq!(hit.erase_chars, 3);
+        assert_eq!(hit.captures, vec![Some("sig".into())]);
+
+        assert!(compiled
+            .match_input("hello SIG", Some("space"), &fg())
+            .is_none());
+        assert!(compiled
+            .match_input("hellosig", Some("space"), &fg())
+            .is_none());
+    }
+
+    #[test]
+    fn literal_ignore_case_unicode_multichar_folding_and_boundary() {
+        // 'İ' (\u{0130}) folds to ['i', '\u{0307}'] (2 chars); 'i\u{0307}' is 2 chars.
+        let compiled = compile_config(&Config {
+            rules: vec![
+                literal_rule("dotted", "i\u{0307}", true),
+                literal_rule("combining_only", "\u{0307}", true),
+            ],
+            ..Config::default()
+        })
+        .unwrap();
+
+        let hit = compiled
+            .match_input("hi \u{0130}", Some("space"), &fg())
+            .unwrap();
+        assert_eq!(hit.rule_id, "dotted");
+        assert_eq!(hit.matched, "\u{0130}");
+        assert_eq!(hit.erase_chars, 1);
+        assert_eq!(hit.captures, vec![Some("\u{0130}".into())]);
+
+        // '\u{0307}' must not match the trailing half of '\u{0130}'!
+        let partial_only = compile_config(&Config {
+            rules: vec![literal_rule("combining_only", "\u{0307}", true)],
+            ..Config::default()
+        })
+        .unwrap();
+        assert!(partial_only
+            .match_input("hi \u{0130}", Some("space"), &fg())
+            .is_none());
+
+        // Reverse direction: rule is '\u{0130}' (1 char), input has "i\u{0307}" (2 chars).
+        let reverse = compile_config(&Config {
+            rules: vec![literal_rule("cap_i_dot", "\u{0130}", true)],
+            ..Config::default()
+        })
+        .unwrap();
+        let hit2 = reverse
+            .match_input("hi i\u{0307}", Some("space"), &fg())
+            .unwrap();
+        assert_eq!(hit2.matched, "i\u{0307}");
+        assert_eq!(hit2.erase_chars, 2);
+        assert_eq!(hit2.captures, vec![Some("i\u{0307}".into())]);
+    }
+
+    #[test]
+    fn regex_set_preserves_mixed_case_sensitivity_captures_and_s17_ties() {
+        let compiled = compile_config(&Config {
+            rules: vec![
+                regex_rule("re_ci", r"id-(\d+)", true),
+                regex_rule("re_cs", r"ID-(\d+)", false),
+                literal_rule("lit1", "abc", true),
+                literal_rule("lit2", "ABC", false),
+            ],
+            ..Config::default()
+        })
+        .unwrap();
+
+        let hit_ci = compiled.match_input("ID-42", Some("space"), &fg()).unwrap();
+        assert_eq!(hit_ci.rule_id, "re_ci");
+        assert_eq!(hit_ci.parameter.as_deref(), Some("42"));
+        assert_eq!(hit_ci.tied_rule_ids, vec!["re_cs".to_string()]);
+
+        let hit_ci_lower = compiled.match_input("id-7", Some("space"), &fg()).unwrap();
+        assert_eq!(hit_ci_lower.rule_id, "re_ci");
+        assert!(hit_ci_lower.tied_rule_ids.is_empty());
+
+        let hit_lit = compiled.match_input("ABC", Some("space"), &fg()).unwrap();
+        assert_eq!(hit_lit.rule_id, "lit1");
+        assert_eq!(hit_lit.tied_rule_ids, vec!["lit2".to_string()]);
+    }
+
+    #[test]
+    fn regex_set_survives_rule_index_shift_after_cloud_override() {
+        let personal = compile_config(&Config {
+            rules: vec![
+                literal_rule("p1", "override-me", false),
+                regex_rule("re1", r"num-(\d+)", false),
+            ],
+            ..Config::default()
+        })
+        .unwrap();
+
+        let cloud = CloudTable {
+            schema_version: 1,
+            revision: 1,
+            updated_at: None,
+            rules: vec![literal_rule("c1", "override-me", false)],
+            unreadable_count: 0,
+        };
+
+        let merged = merge_cloud(
+            &personal,
+            Some(&cloud),
+            true,
+            &BTreeSet::new(),
+            &[],
+            &|_| true,
+        );
+        let hit = merged
+            .compiled
+            .match_input("num-99", Some("space"), &fg())
+            .unwrap();
+        assert_eq!(hit.rule_id, "re1");
+        assert_eq!(hit.parameter.as_deref(), Some("99"));
+    }
 }

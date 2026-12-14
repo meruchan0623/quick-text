@@ -108,10 +108,11 @@ impl CompiledConfig {
                 // Later words are shorter still.
                 return None;
             }
+            let word_lower = word.to_lowercase();
             let mut found: Vec<&CompiledRule> = self
                 .rules
                 .iter()
-                .filter(|compiled| starts_with(&compiled.rule, word))
+                .filter(|compiled| starts_with(compiled, word, &word_lower))
                 .collect();
             if found.is_empty() {
                 continue;
@@ -138,17 +139,17 @@ impl CompiledConfig {
     }
 }
 
-fn starts_with(rule: &Rule, word: &str) -> bool {
-    if rule.match_spec.kind != MatchKind::Literal {
+fn starts_with(compiled: &CompiledRule, word: &str, word_lower: &str) -> bool {
+    if compiled.rule.match_spec.kind != MatchKind::Literal {
         return false;
     }
-    let abbreviation = &rule.match_spec.value;
-    if rule.ignore_case {
-        abbreviation
-            .to_lowercase()
-            .starts_with(&word.to_lowercase())
+    if compiled.rule.ignore_case {
+        compiled
+            .lower_literal
+            .as_deref()
+            .is_some_and(|lower| lower.starts_with(word_lower))
     } else {
-        abbreviation.starts_with(word)
+        compiled.rule.match_spec.value.starts_with(word)
     }
 }
 

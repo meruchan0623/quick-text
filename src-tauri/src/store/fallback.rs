@@ -777,10 +777,7 @@ fn compile_lenient(config: &Config) -> (CompiledConfig, Vec<String>) {
                 .filter(|rule| rule.enabled)
                 .map(|rule| rule.id.clone())
                 .collect();
-            let compiled = CompiledConfig {
-                config: config.clone(),
-                rules: vec![],
-            };
+            let compiled = CompiledConfig::empty(config.clone());
             (compiled, skipped)
         }
     }

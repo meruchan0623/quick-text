@@ -61,10 +61,7 @@ impl Store {
             problem_sink: None,
             store_sink: None,
             manual_changes: Default::default(),
-            personal_compiled: CompiledConfig {
-                config: Config::default(),
-                rules: vec![],
-            },
+            personal_compiled: CompiledConfig::empty(Config::default()),
             cloud: Default::default(),
             personal_ids: Default::default(),
         };
