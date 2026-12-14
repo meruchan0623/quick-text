@@ -101,3 +101,54 @@ fn navigation_resets_the_prefix() {
     keys.extend(chars("c"));
     assert_eq!(type_keys(&compiled, &keys), None);
 }
+
+#[test]
+fn ascii_and_fullwidth_semicolon_trigger_with_exact_erase_chars() {
+    let config = Config {
+        rules: vec![rule("greet", "hi", TriggerMode::Terminator)],
+        ..Config::default()
+    };
+    let compiled = compile_config(&config).unwrap();
+    let foreground = ForegroundContext::default();
+
+    for (input, sep) in [("hi;", ";"), ("hi；", "；")] {
+        let mut buffer = String::new();
+        let mut matched_result = None;
+        for key in chars(input) {
+            let previous = typed_terminator(&key).map(|name| (buffer.clone(), name));
+            apply_key_edit(&mut buffer, &key);
+            if matches!(key, KeyEdit::Text(_)) {
+                matched_result = match_typed(
+                    &compiled,
+                    &buffer,
+                    previous.as_ref().map(|(text, name)| (text.as_str(), *name)),
+                    &foreground,
+                );
+            }
+        }
+        let (matched, terminator) =
+            matched_result.unwrap_or_else(|| panic!("expected match for {sep}"));
+        assert_eq!(matched.rule_id, "greet");
+        assert_eq!(matched.erase_chars, 2);
+        assert_eq!(terminator, Some("semicolon"));
+    }
+}
+
+#[test]
+fn fullwidth_semicolon_does_not_trigger_space_only_rule() {
+    let mut space_only = rule("greet", "hi", TriggerMode::Terminator);
+    space_only.terminator = Some(Terminator {
+        keys: vec!["space".into()],
+        consume: true,
+    });
+    let config = Config {
+        rules: vec![space_only],
+        ..Config::default()
+    };
+    let compiled = compile_config(&config).unwrap();
+    assert_eq!(type_keys(&compiled, &chars("hi；")), None);
+    assert_eq!(
+        type_keys(&compiled, &chars("hi ")),
+        Some(("greet".into(), Some("space")))
+    );
+}

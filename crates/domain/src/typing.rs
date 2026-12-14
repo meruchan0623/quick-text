@@ -87,13 +87,13 @@ pub fn apply_key_edit(text: &mut String, edit: &KeyEdit) {
     }
 }
 
-/// The terminator an edit types, if it is one: a space or a semicolon. The
-/// character also joins the buffer, so a rule whose abbreviation contains it
-/// can still match as typed.
+/// The terminator an edit types, if it is one: a space or a semicolon (ASCII `;`
+/// or full-width `；` U+FF1B from CJK IMEs). The character also joins the buffer,
+/// so a rule whose abbreviation contains it can still match as typed.
 pub fn typed_terminator(edit: &KeyEdit) -> Option<&'static str> {
     match edit {
         KeyEdit::Text(value) if value == " " => Some("space"),
-        KeyEdit::Text(value) if value == ";" => Some("semicolon"),
+        KeyEdit::Text(value) if value == ";" || value == "\u{ff1b}" => Some("semicolon"),
         _ => None,
     }
 }
@@ -188,6 +188,7 @@ mod tests {
     fn only_space_and_semicolon_are_terminators() {
         assert_eq!(typed_terminator(&text(" ")), Some("space"));
         assert_eq!(typed_terminator(&text(";")), Some("semicolon"));
+        assert_eq!(typed_terminator(&text("；")), Some("semicolon"));
         assert_eq!(typed_terminator(&text("\t")), None);
         assert_eq!(typed_terminator(&KeyEdit::Reset), None);
     }
