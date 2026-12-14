@@ -4826,3 +4826,60 @@ describe('团队话术 (docs/cloud-phrases.md §6)', () => {
     expect(container.textContent).not.toContain('团队话术同步');
   });
 });
+  it('opens Playground as a popover under its header button, stays open on inside clicks, and closes on toggle or outside clicks', async () => {
+    const mounted = await mount();
+    const { container } = mounted;
+    const settingsBtn = button(container, '设置');
+    const anchor = settingsBtn?.nextElementSibling;
+    expect(anchor?.className).toBe('playground-anchor');
+    const playgroundBtn = anchor?.querySelector('button.playground-toggle');
+    expect(playgroundBtn?.textContent.trim()).toBe('Playground');
+
+    const theme = container.querySelector('header .theme-toggle');
+    expect(theme?.textContent.trim()).toBe('');
+    expect(theme?.hasAttribute('title')).toBe(false);
+
+    // 1. Click Playground button -> opens popover under the button while keeping the list behind
+    await click(mounted, 'Playground');
+    const popover = container.querySelector('.playground-anchor .playground-popover');
+    expect(popover).not.toBeNull();
+    expect(container.querySelectorAll('tbody tr').length).toBeGreaterThan(0);
+
+    // 2. Clicking inside popover keeps it open, and typing still expands rules
+    const pgInput = popover?.querySelector<HTMLInputElement>(
+      'input[aria-label="Playground 测试输入框"]',
+    );
+    expect(pgInput).not.toBeNull();
+    const firstSample = popover?.querySelector('.playground-chips button')?.textContent.trim();
+    expect(firstSample).toBeTruthy();
+    await mounted.act(() => {
+      pgInput?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      pgInput?.click();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        pgInput,
+        `${firstSample} `,
+      );
+      pgInput?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.querySelector('.playground-popover')).not.toBeNull();
+    expect(container.querySelector('.playground-result')?.textContent).toContain('已展开');
+
+    await click(mounted, '清空');
+    expect(container.querySelector('.playground-popover')).not.toBeNull();
+
+    // 3. Clicking Playground button again closes popover
+    await click(mounted, 'Playground');
+    expect(container.querySelector('.playground-popover')).toBeNull();
+
+    // 4. Re-open then click outside popover -> closes popover
+    await click(mounted, 'Playground');
+    expect(container.querySelector('.playground-popover')).not.toBeNull();
+    const outside = container.querySelector('footer');
+    expect(outside).not.toBeNull();
+    await mounted.act(() => {
+      outside?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      outside?.click();
+    });
+    expect(container.querySelector('.playground-popover')).toBeNull();
+  });
+

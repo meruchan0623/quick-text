@@ -36,10 +36,10 @@ import UpdateSection, { AUTO_CHECK_DELAY_MS, updateAvailable, useUpdates } from 
 import { LinesInput } from './LinesInput';
 import BlacklistPicker from './BlacklistPicker';
 import CandidateHintSection from './CandidateHintSection';
-import { toggleBlacklistEntry } from './lib/blacklist';
+import Playground, { type PlaygroundEntry } from './Playground';
 import { isCandidateHint } from './lib/hint';
 import {
-  countByGroup,
+  addGroupCounts,
   diagnosticField,
   groupKey,
   pruneSelection,
@@ -54,8 +54,10 @@ import {
   ASSET_DOWNLOAD_ERROR,
   AUTO_SYNC_MINUTES,
   DEFAULT_AUTO_SYNC_MINUTES,
+  actionBody,
   autoSyncLabel,
   cloudMappings,
+  cloudRows,
   cloudRuleName,
   mappingSearchText,
   overridingPhrases,
@@ -126,6 +128,7 @@ export default function App({
   const [state, setState] = useState<State | null>(null),
     [config, setConfig] = useState<Config>(emptyConfig),
     [tab, setTab] = useState<'manage' | 'settings'>('manage'),
+    [playgroundOpen, setPlaygroundOpen] = useState(false),
     [theme, setTheme] = useTheme(),
     [search, setSearch] = useState(''),
     [group, setGroup] = useState('全部'),
@@ -146,6 +149,7 @@ export default function App({
   const [editingErrors, setEditingErrors] = useState<Data[]>([]);
   const deferredSearch = useDeferredValue(search);
   const tableWrapRef = useRef<HTMLDivElement>(null);
+  const playgroundAnchorRef = useRef<HTMLDivElement>(null);
   // The import's save in flight, from 「确认导入并生效」 until it is done or failed: its dialog
   // cannot be closed meanwhile (review C10, see there).
   const [importing, setImporting] = useState(false);
@@ -765,6 +769,52 @@ export default function App({
     };
   }, [cloud.state]);
 
+  // What Playground can expand, team phrases and mappings first (they win over 我的指令).
+  const playgroundEntries = useMemo(() => {
+    const list: PlaygroundEntry[] = [];
+    for (const row of cloudRows(cloud.state)) {
+      const { entry, rule } = row;
+      if (entry.status !== 'active' || rule === null || rule.match.kind !== 'literal') continue;
+      if (rule.match.value === '') continue;
+      list.push({
+        id: `team:${entry.id}`,
+        abbreviation: rule.match.value,
+        ignoreCase: rule.ignore_case,
+        triggerMode: rule.trigger_mode === 'immediate' ? 'immediate' : 'terminator',
+        description: rule.description,
+        previewText: actionBody(rule.action),
+        sourceLabel: '团队话术',
+      });
+    }
+    for (const m of mappingRows) {
+      const { entry, sourceRule } = m;
+      if (entry.status !== 'active' || !entry.mapping.enabled || entry.mapping.match_value === '')
+        continue;
+      list.push({
+        id: `map:${entry.mapping.cloud_id}`,
+        abbreviation: entry.mapping.match_value,
+        ignoreCase: entry.mapping.ignore_case,
+        triggerMode: entry.mapping.trigger_mode === 'immediate' ? 'immediate' : 'terminator',
+        description: entry.mapping.description,
+        previewText: sourceRule ? actionBody(sourceRule.action) : '（团队映射内容）',
+        sourceLabel: '团队映射',
+      });
+    }
+    for (const r of readable) {
+      if (!r.enabled || r.match.kind !== 'literal' || r.match.value === '') continue;
+      if (overridden.has(r.id)) continue;
+      list.push({
+        id: `mine:${r.id}`,
+        abbreviation: r.match.value,
+        ignoreCase: r.ignore_case,
+        triggerMode: r.trigger_mode === 'immediate' ? 'immediate' : 'terminator',
+        description: r.description,
+        previewText: actionBody(r.action),
+        sourceLabel: '我的指令',
+      });
+    }
+    return list;
+  }, [cloud.state, mappingRows, readable, overridden]);
 
   const editingMappingRow =
     editingMappingId === null
@@ -1152,6 +1202,26 @@ export default function App({
           设置
           {hasUpdate && <span aria-hidden="true" className="update-dot" />}
         </button>
+        <div className="playground-anchor" ref={playgroundAnchorRef}>
+          <button
+            type="button"
+            className={`playground-toggle${playgroundOpen ? ' active' : ''}`}
+            aria-expanded={playgroundOpen}
+            onClick={() => setPlaygroundOpen((v) => !v)}
+          >
+            <span aria-hidden="true" className="playground-icon" />
+            Playground
+          </button>
+          {playgroundOpen && (
+            <Playground
+              entries={playgroundEntries}
+              platform={platform}
+              paused={Boolean(live ? live.manualPause : state?.paused)}
+              anchorRef={playgroundAnchorRef}
+              onClose={() => setPlaygroundOpen(false)}
+            />
+          )}
+        </div>
         <span className="header-summary">{summary}</span>
         <label className="switch startup-toggle">
           <input
