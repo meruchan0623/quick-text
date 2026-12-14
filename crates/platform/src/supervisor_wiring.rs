@@ -753,8 +753,8 @@ mod tests {
         let executor = Executor::new();
         let supervisor = rig.build(executor.clone(), Inputs::new());
         let watchdog = run(&supervisor, rig.runtime.clone(), Duration::from_millis(5)).unwrap();
-        wait_until("driver ticking", || {
-            executor.budget_checks.load(Ordering::SeqCst) > 0
+        wait_until("driver ticking and healthy", || {
+            executor.budget_checks.load(Ordering::SeqCst) > 0 && rig.state() == HealthState::Healthy
         });
 
         assert!(begin_shutdown(&rig.runtime));
