@@ -928,6 +928,37 @@ describe('设置 page', () => {
     expect(row?.textContent).toContain(';s1');
   });
 
+  it('exports the diagnostics log bundle from the history card and ignores cancellation', async () => {
+    const mounted = await mount();
+    const { backend, container } = mounted;
+    await waitFor(mounted, () => {
+      expect(headerStatus(container)).toBe('监听中');
+    });
+    await showSettings(mounted);
+    const historyCard = container.querySelector<HTMLElement>('.settings-history-card');
+    expect(button(historyCard ?? container, '导出日志')).toBeDefined();
+
+    await click(mounted, '导出日志');
+    expect(callsOf(backend, 'export_diagnostics')).toEqual([
+      expect.objectContaining({ command: 'export_diagnostics', args: { redaction: 'summary' } }),
+    ]);
+    expect(container.querySelector('.status-text')?.textContent).toBe(
+      '已导出日志诊断包：mock://quicktext-diagnostics.zip',
+    );
+
+    const cancelled = await mount({ dialog: 'cancel' });
+    await waitFor(cancelled, () => {
+      expect(headerStatus(cancelled.container)).toBe('监听中');
+    });
+    await showSettings(cancelled);
+    await click(cancelled, '导出日志');
+    expect(callsOf(cancelled.backend, 'export_diagnostics')).toEqual([
+      expect.objectContaining({ command: 'export_diagnostics', args: { redaction: 'summary' } }),
+    ]);
+    expect(cancelled.container.querySelector('[role="alert"]')).toBeNull();
+    expect(cancelled.container.querySelector('.status-text')?.textContent).toBe('已连接');
+  });
+
   it('marks unsaved parameters on the settings page', async () => {
     const mounted = await mount();
     const { backend, container } = mounted;

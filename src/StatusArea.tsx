@@ -38,13 +38,24 @@ export function BannerStack({
 export function HistoryList({
   rows,
   ruleName,
+  onExportLogs,
+  exportingLogs,
 }: {
   rows: readonly HistoryRow[];
   ruleName: (id: string) => string;
+  onExportLogs?: (() => void) | undefined;
+  exportingLogs?: boolean | undefined;
 }) {
   return (
     <section className="settings-card settings-history-card" aria-label="日志">
-      <h3>日志</h3>
+      <div className="history-head">
+        <h3>日志</h3>
+        {onExportLogs && (
+          <button type="button" onClick={onExportLogs} disabled={exportingLogs}>
+            {exportingLogs ? '正在导出…' : '导出日志'}
+          </button>
+        )}
+      </div>
       {rows.length > 0 ? (
         <div className="history-table-wrap">
           <table className="history-table">

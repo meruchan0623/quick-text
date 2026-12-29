@@ -161,6 +161,7 @@ export default function App({
   // The import's save in flight, from 「确认导入并生效」 until it is done or failed: its dialog
   // cannot be closed meanwhile (review C10, see there).
   const [importing, setImporting] = useState(false);
+  const [exportingLogs, setExportingLogs] = useState(false);
   // Clear the editor's validation errors when another rule is opened.
   const [errorsFor, setErrorsFor] = useState(editing?.id);
   if (errorsFor !== editing?.id) {
@@ -622,6 +623,18 @@ export default function App({
       if (view !== null) show(view);
     });
   const openDataDir = () => run(() => call('open_data_dir'));
+  const exportLogs = async () => {
+    setExportingLogs(true);
+    setError('');
+    try {
+      const path = await call<string | null>('export_diagnostics', { redaction: 'summary' });
+      if (path) setMessage(`已导出日志诊断包：${path}`);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setExportingLogs(false);
+    }
+  };
   const openProjectPage = () =>
     run(() => call('open_project_page'), '已在浏览器中打开 GitHub 项目');
   const platform: string | undefined = state?.platform ?? state?.engine_detail?.platform;
@@ -1965,6 +1978,8 @@ export default function App({
             <HistoryList
               rows={runtime.status === 'ready' ? runtime.history : []}
               ruleName={ruleName}
+              onExportLogs={() => void exportLogs()}
+              exportingLogs={exportingLogs}
             />
             <p className="muted license">
               Quicktext · GPL-3.0-or-later · 第三方组件见 THIRD_PARTY_NOTICES.md ·{' '}

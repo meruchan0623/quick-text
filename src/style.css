@@ -1355,6 +1355,19 @@ dd {
 .capability-tag.unavailable {
   color: var(--warning);
 }
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.history-head h3 {
+  margin: 0;
+}
+.history-head button {
+  border-radius: 999px;
+}
 .history-table-wrap {
   overflow-x: auto;
 }
