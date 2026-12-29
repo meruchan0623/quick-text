@@ -26,8 +26,11 @@ pub fn hint_anchor() -> Option<(i32, i32)> {
             }
         }
         let mut rect: RECT = zeroed();
-        (GetWindowRect(window, &mut rect) != 0)
-            .then(|| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+        if GetWindowRect(window, &mut rect) != 0 {
+            Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+        } else {
+            None
+        }
     }
 }
 
