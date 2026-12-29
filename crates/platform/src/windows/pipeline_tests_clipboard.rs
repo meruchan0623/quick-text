@@ -250,14 +250,31 @@ fn slow_delay_rendering_past_the_hold_budget_refuses() {
 fn unreadable_format_refuses_before_erasure() {
     let mut rig = rig_with(rich_text());
     let candidate = rig.type_str("btw").unwrap();
-    rig.clipboard.fail_read(0xC0A2);
+    // Standard format failure refuses before erasure even under BestEffort.
+    rig.clipboard.fail_read(13);
     assert_eq!(
         rig.execute(&candidate).unwrap_err(),
-        "Clipboard format 0xc0a2 could not be read; trigger preserved"
+        "Clipboard format 0xd could not be read; trigger preserved"
     );
     assert!(rig.injector.calls().is_empty(), "trigger preserved");
     assert_eq!(rig.clipboard.content(), rich_text());
     assert_eq!(rig.clipboard.clears(), 0);
+}
+
+#[test]
+fn unreadable_registered_format_is_skipped_under_best_effort() {
+    let rich = rich_text();
+    let mut rig = rig_with(rich.clone());
+    rig.clipboard.fail_read(0xC0A2);
+    let result = paste(&mut rig);
+    assert_eq!(result.status, "unknown", "{}", result.message);
+    // 0xC0A2 was unreadable and skipped; CF_METAFILEPICT (index 7) is re-synthesized from CF_ENHMETAFILE.
+    let expected: Formats = rich[..7]
+        .iter()
+        .filter(|(format, _)| *format != 0xC0A2)
+        .cloned()
+        .collect();
+    assert_eq!(rig.clipboard.content(), expected);
 }
 
 #[test]
