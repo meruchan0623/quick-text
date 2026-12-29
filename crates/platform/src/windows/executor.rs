@@ -405,7 +405,7 @@ pub(super) fn classify(
     sent: bool,
 ) -> Verdict {
     let reason_for = |message: &str| reported.unwrap_or_else(|| reason_for(message, stage));
-    match result {
+    let verdict = match result {
         Ok(run) => {
             let stopped = match run.status.as_str() {
                 "cancelled" => Some(ReasonCode::Cancelled),
@@ -427,7 +427,22 @@ pub(super) fn classify(
             let reason = reason_for(message);
             Verdict::new(outcome_for(reason, sent), reason, sent)
         }
+    };
+    if verdict.reason == ReasonCode::Internal {
+        let result_kind = match result {
+            Ok(_) => "ok_failed",
+            Err(_) => "err",
+        };
+        tracing::warn!(
+            event = "executor.internal_error",
+            stage = stage.as_str(),
+            reported = ?reported,
+            sent = verdict.side_effects,
+            result_kind,
+            "run classified as internal error"
+        );
     }
+    verdict
 }
 
 fn micros(from: Instant, to: Instant) -> Option<u64> {

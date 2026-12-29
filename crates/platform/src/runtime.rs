@@ -13,7 +13,8 @@
 //! panicking listener never runs on (or blocks) an input, executor or
 //! supervisor thread.
 use crate::health::{
-    EngineEvent, EngineState, HealthSnapshot, HealthState, HistoryEntry, PauseReasons, StatusText,
+    EngineEvent, EngineState, HealthSnapshot, HealthState, HistoryEntry, Outcome, PauseReasons,
+    StatusText,
 };
 use crate::history::{History, MissExplanation, Record};
 use crate::traits::{Clock, SystemClock};
@@ -682,12 +683,56 @@ impl Runtime {
     /// `try_send`, see [`EventThread::post`]); the history ring and the
     /// listener list are taken briefly inside it.
     pub fn record(&self, record: Record) -> HistoryEntry {
-        let mut thread = self.events.lock();
-        let entry = self
-            .history
-            .push(record, self.clock.now(), self.clock.wall_ms());
-        if !self.listeners.read().is_empty() {
-            self.post_locked(&mut thread, Some(entry.clone()));
+        let entry = {
+            let mut thread = self.events.lock();
+            let entry = self
+                .history
+                .push(record, self.clock.now(), self.clock.wall_ms());
+            if !self.listeners.read().is_empty() {
+                self.post_locked(&mut thread, Some(entry.clone()));
+            }
+            entry
+        };
+        if entry.outcome == Outcome::Failed {
+            tracing::warn!(
+                event = "execution.finished",
+                seq = entry.seq,
+                rule_id = %entry.rule_id,
+                trigger = ?entry.trigger,
+                outcome = ?entry.outcome,
+                reason = ?entry.reason,
+                process = entry.process.as_deref().unwrap_or(""),
+                completed_steps = entry.completed_steps,
+                side_effects = entry.side_effects,
+                skipped_formats = ?entry.skipped_formats,
+                total_us = entry.timings.total_us,
+                queue_us = entry.timings.queue_us,
+                resolve_us = entry.timings.resolve_us,
+                erase_us = entry.timings.erase_us,
+                output_us = entry.timings.output_us,
+                restore_us = entry.timings.restore_us,
+                "execution failed"
+            );
+        } else {
+            tracing::info!(
+                event = "execution.finished",
+                seq = entry.seq,
+                rule_id = %entry.rule_id,
+                trigger = ?entry.trigger,
+                outcome = ?entry.outcome,
+                reason = ?entry.reason,
+                process = entry.process.as_deref().unwrap_or(""),
+                completed_steps = entry.completed_steps,
+                side_effects = entry.side_effects,
+                skipped_formats = ?entry.skipped_formats,
+                total_us = entry.timings.total_us,
+                queue_us = entry.timings.queue_us,
+                resolve_us = entry.timings.resolve_us,
+                erase_us = entry.timings.erase_us,
+                output_us = entry.timings.output_us,
+                restore_us = entry.timings.restore_us,
+                "execution finished"
+            );
         }
         entry
     }

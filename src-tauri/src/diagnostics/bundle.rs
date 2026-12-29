@@ -8,6 +8,7 @@
 //! | `health.json`: health and capability snapshot, log level | yes | yes |
 //! | `config-summary.json`: counts and reason codes only | yes | yes |
 //! | `logs/quicktext.YYYY-MM-DD.log`: the last 7 days | yes | yes |
+//! | `logs/quicktext.YYYY-MM-DD.jsonl`: structured JSONL logs for the last 7 days | yes | yes |
 //! | `crashes/crash-*.txt`: the newest crash records | yes | yes |
 //! | `active.json`: the active configuration, phrases included | no | yes |
 //!
@@ -15,7 +16,7 @@
 //! the user name in profile paths is replaced by `%USERNAME%`.
 use super::{
     level::LevelState,
-    logging::{log_dir, FILE_PREFIX, FILE_SUFFIX, MAX_LOG_FILES},
+    logging::{log_dir, FILE_PREFIX, FILE_SUFFIX, JSONL_SUFFIX, MAX_LOG_FILES},
     redact::redact_user_paths,
 };
 use crate::{
@@ -391,12 +392,12 @@ fn recent_logs(dir: &Path, now: SystemTime) -> Vec<(String, std::path::PathBuf)>
     logs
 }
 
-/// The `YYYY-MM-DD` of `quicktext.YYYY-MM-DD.log`.
+/// The `YYYY-MM-DD` of `quicktext.YYYY-MM-DD.log` or `quicktext.YYYY-MM-DD.jsonl`.
 fn log_date(name: &str) -> Option<&str> {
-    let date = name
-        .strip_prefix(FILE_PREFIX)?
-        .strip_prefix('.')?
-        .strip_suffix(FILE_SUFFIX)?
+    let rest = name.strip_prefix(FILE_PREFIX)?.strip_prefix('.')?;
+    let date = rest
+        .strip_suffix(FILE_SUFFIX)
+        .or_else(|| rest.strip_suffix(JSONL_SUFFIX))?
         .strip_suffix('.')?;
     let shape_ok = date.len() == 10
         && date.bytes().enumerate().all(|(i, b)| match i {
@@ -908,6 +909,11 @@ mod tests {
             )
             .unwrap();
         }
+        fs::write(
+            logs.join("quicktext.2026-10-22.jsonl"),
+            r#"{"event":"execution.finished","path":"C:\\Users\\alice\\AppData\\Roaming"}"#.to_owned() + "\n",
+        )
+        .unwrap();
         fs::write(logs.join("unrelated.txt"), SENTINEL).unwrap();
         fs::write(dir.join("crash-20261020-080000.txt"), "thread: main\n").unwrap();
         fs::write(dir.join("crash-20261021-080000.txt"), "thread: hook\n").unwrap();
@@ -941,6 +947,7 @@ mod tests {
                 "logs/quicktext.2026-10-19.log",
                 "logs/quicktext.2026-10-20.log",
                 "logs/quicktext.2026-10-21.log",
+                "logs/quicktext.2026-10-22.jsonl",
                 "logs/quicktext.2026-10-22.log",
                 "manifest.json",
                 "system.json",
@@ -1095,14 +1102,25 @@ mod tests {
 
         let files = entries(&dir, Redaction::Full);
         assert!(files["active.json"].contains(&body));
-        let logs: String = files
+        let text_logs: String = files
             .iter()
-            .filter(|(name, _)| name.starts_with("logs/"))
+            .filter(|(name, _)| name.starts_with("logs/") && name.ends_with(".log"))
             .map(|(_, text)| text.as_str())
             .collect();
-        assert_eq!(logs.matches("app.panic").count(), 2, "{logs}");
-        assert_eq!(logs.matches("frontend.error").count(), 1, "{logs}");
-        assert!(logs.contains(r#"stack=["D3f9Kq_x.js:3:4"]"#), "{logs}");
+        let jsonl_logs: String = files
+            .iter()
+            .filter(|(name, _)| name.starts_with("logs/") && name.ends_with(".jsonl"))
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(text_logs.matches("app.panic").count(), 2, "{text_logs}");
+        assert_eq!(text_logs.matches("frontend.error").count(), 1, "{text_logs}");
+        assert!(text_logs.contains(r#"stack=["D3f9Kq_x.js:3:4"]"#), "{text_logs}");
+        assert_eq!(jsonl_logs.matches("app.panic").count(), 2, "{jsonl_logs}");
+        assert_eq!(jsonl_logs.matches("frontend.error").count(), 1, "{jsonl_logs}");
+        for line in jsonl_logs.lines() {
+            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(parsed["event"].is_string(), "{line}");
+        }
         let crashes = files.keys().filter(|name| name.starts_with("crashes/"));
         assert_eq!(crashes.count(), 2);
         for (name, text) in files.iter().filter(|(name, _)| *name != "active.json") {
@@ -1130,6 +1148,9 @@ mod tests {
         .unwrap();
         let files = build(&dir, Redaction::Full, &[r"D:\Profiles\alice"]);
         assert!(files["logs/quicktext.2026-10-22.log"].contains(r"C:\Users\%USERNAME%\AppData"));
+        assert!(
+            files["logs/quicktext.2026-10-22.jsonl"].contains(r"C:\\Users\\%USERNAME%\\AppData")
+        );
         assert!(files["active.json"].contains(r"D:\\Profiles\\%USERNAME%\\tool.exe"));
         for (name, text) in &files {
             assert!(!text.contains("alice"), "{name} names the user:\n{text}");
@@ -1558,11 +1579,15 @@ mod tests {
     #[test]
     fn log_names_and_codes_are_validated() {
         assert_eq!(log_date("quicktext.2026-10-22.log"), Some("2026-10-22"));
+        assert_eq!(log_date("quicktext.2026-10-22.jsonl"), Some("2026-10-22"));
         for name in [
             "quicktext.2026-10-22.log.bak",
+            "quicktext.2026-10-22.jsonl.bak",
             "quicktext.2026-1-22.log",
             "other.2026-10-22.log",
+            "other.2026-10-22.jsonl",
             "quicktext.log",
+            "quicktext.jsonl",
         ] {
             assert_eq!(log_date(name), None, "{name}");
         }

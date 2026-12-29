@@ -3,9 +3,11 @@
 //! # Output
 //!
 //! - `<data_dir>/logs/quicktext.YYYY-MM-DD.log`, one file per UTC day,
-//!   the newest [`MAX_LOG_FILES`] kept. Lines are written by a background
-//!   thread (`tracing_appender::non_blocking`), so a log call never waits for
-//!   the disk; under extreme load lines are dropped rather than stalling the
+//!   and `<data_dir>/logs/quicktext.YYYY-MM-DD.jsonl`, structured JSON Lines
+//!   for machine analysis and diagnostics export. For each suffix the newest
+//!   [`MAX_LOG_FILES`] are kept. Lines are written by background threads
+//!   (`tracing_appender::non_blocking`), so a log call never waits for the
+//!   disk; under extreme load lines are dropped rather than stalling the
 //!   caller (hook and executor threads log too).
 //! - stderr as well in debug builds, or whenever the log directory is
 //!   unusable.
@@ -44,15 +46,21 @@
 //! | `autostart.repair_failed` | warn | the autostart entry could not be checked or repaired at startup; error |
 //! | `clipboard.options_set` | info | the clipboard lease options were set at startup (`app.clipboard` prefs); restore policy and `restore_delay_ms` |
 //! | `clipboard.busy` | warn | the clipboard could not be opened; `attempts` |
+//! | `clipboard.clear_failed` | warn | `EmptyClipboard` failed on Windows; `os_error` |
 //! | `clipboard.exclusion_unregistered` | warn | a clipboard-history exclusion format could not be registered and is left out (the paste does not depend on it); format name |
 //! | `clipboard.lease_refused` | warn | the clipboard backup was refused, so no lease was taken; reason code |
 //! | `clipboard.owner_hung` | warn | the clipboard owner does not respond; the lease degrades instead of reading its formats |
+//! | `clipboard.read_failed` | warn | a Windows clipboard read API failed (`GetClipboardData`, `GlobalSize`, `GlobalLock`, `GetEnhMetaFileBits`); `format`, `op`, `os_error` |
 //! | `clipboard.read_timeout` | warn | a read on the clipboard backup worker did not finish in time; `wait_ms` |
 //! | `clipboard.skipped` | info | formats were left out of the clipboard backup; the skipped formats and the restore policy |
+//! | `clipboard.stage_failed` | warn | staging clipboard memory failed (`GlobalAlloc`, `GlobalLock`, `SetEnhMetaFileBits`); `op`, `bytes_len`, `os_error` |
 //! | `clipboard.text_unavailable` | warn | a rule that uses `{cliptext}` got no clipboard text; reason (busy, no text, too large, unreadable), never the text |
 //! | `clipboard.slow` | warn | the clipboard was held open past its budget; `held_ms`, `budget_ms` |
-//! | `clipboard.unreadable` | warn | an enumerated clipboard format gave no data or unreadable memory; the backup is refused; format id |
+//! | `clipboard.unreadable` | warn | an enumerated clipboard format gave no data or unreadable memory; `format`, `kind`, and whether it was `skipped` under BestEffort |
+//! | `clipboard.unverifiable` | warn | verifying the lease's written payload or a derived format failed; `format`, `phase`, `kind` |
+//! | `clipboard.window_failed` | warn | creating the hidden clipboard owner window failed; `os_error` |
 //! | `clipboard.worker_failed` | warn | the clipboard backup worker thread did not start; error |
+//! | `clipboard.write_failed` | warn | `SetClipboardData` failed on Windows; `format`, `os_error` |
 //! | `cloud.cache_discarded` | info | a team phrase cache of another server address than the one set (or recording none) was removed, at startup or after the address changed; it was never loaded |
 //! | `cloud.cache_remove_failed` | warn | that cache could not be removed; it stays unused (its recorded source differs) and `last_error` says so; error |
 //! | `cloud.cache_unreadable` | warn | the team phrase cache (`cloud-phrases.json`) could not be read at startup; code (`io`, `schema_newer`, `too_many_rules`) and a detail without file content |
@@ -82,10 +90,12 @@
 //! | `events.emit_failed` | warn | an event could not be sent to the frontend; event name and error |
 //! | `events.observer_panic` | warn | an EventBus observer (the tray, the last-known-good tracker) panicked; which callback |
 //! | `events.start_failed` | error | the EventBus thread did not start; no events will be sent |
+//! | `execution.finished` | info / warn | one execution recorded in history (warn on `failed`); identifiers, codes, process name, steps, side effects, skipped formats and stage timings only (never phrase or clipboard content) |
 //! | `executor.clipboard_probe_cached` | debug | the clipboard health could not be read without waiting; the status last read is reported |
 //! | `executor.budget_skipped` | debug | a stall-check round was skipped: a lock it needs is held elsewhere; which lock (`held`) |
 //! | `executor.clipboard_busy` | warn | a paste was refused: the clipboard is held by a stalled task |
 //! | `executor.fenced` | warn | a stalled task was fenced: its thread may send nothing more and its key-ups are owed; the new `epoch`, `in_flight`, whether it was a `manual` run |
+//! | `executor.internal_error` | warn | `classify` mapped a run to `ReasonCode::Internal`; `stage`, `reported`, `sent`, `result_kind` (never the error message) |
 //! | `executor.manual_send_refused` | warn | manual input was not sent; refusal reason (`send_lock_busy`, `release_owed`, `fenced`, `unclaimed`), `epoch` |
 //! | `executor.panic` | error | an executor task panicked and the worker keeps serving; stage, payload kind (`str` / `string` / `other`, never the payload), `epoch`, whether it was a `manual` run |
 //! | `executor.probe_cached` | debug | the executor health could not be read without waiting; the status last read is reported |
@@ -248,23 +258,30 @@
 //! (not full paths) instead. Parser errors (serde_json) can quote their
 //! input: log `classify()`, line and column rather than their `Display`.
 use std::{
-    io,
+    fmt as std_fmt,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock, PoisonError},
 };
-use tracing::{level_filters::LevelFilter, Subscriber};
+use tracing::{
+    field::{Field, Visit},
+    level_filters::LevelFilter,
+    Event, Subscriber,
+};
 use tracing_appender::{
     non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard},
     rolling::{RollingFileAppender, Rotation},
 };
 use tracing_subscriber::{
-    filter::Targets, fmt, layer::SubscriberExt, registry::Registry, reload, util::SubscriberInitExt,
+    filter::Targets, fmt, layer::Context, layer::SubscriberExt, registry::Registry, reload,
+    util::SubscriberInitExt, Layer,
 };
 
 /// Subdirectory of the data directory that holds the log files.
 pub const LOG_DIR: &str = "logs";
 pub const FILE_PREFIX: &str = "quicktext";
 pub const FILE_SUFFIX: &str = "log";
+pub const JSONL_SUFFIX: &str = "jsonl";
 pub const MAX_LOG_FILES: usize = 7;
 pub const DEFAULT_LEVEL: LevelFilter = LevelFilter::INFO;
 /// Targets that follow the runtime level; everything else is capped at
@@ -273,9 +290,124 @@ const OWN_TARGETS: [&str; 3] = ["quicktext", "quicker_platform", "quicker_domain
 
 pub type FilterHandle = reload::Handle<Targets, Registry>;
 
+/// Holds the background writer guards for both `.log` and `.jsonl` outputs.
+/// Dropping it flushes buffered lines and stops both writer threads.
+pub struct LogGuards {
+    _text: Option<WorkerGuard>,
+    _jsonl: Option<WorkerGuard>,
+}
+
 static FILTER: OnceLock<FilterHandle> = OnceLock::new();
-/// Keeps the writer thread alive; dropped by [`flush`] on exit.
-static GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+/// Keeps the writer threads alive; dropped by [`flush`] on exit.
+static GUARD: Mutex<Option<LogGuards>> = Mutex::new(None);
+
+struct JsonlLayer<W> {
+    writer: W,
+}
+
+impl<W> JsonlLayer<W> {
+    fn new(writer: W) -> Self {
+        Self { writer }
+    }
+}
+
+struct JsonlVisitor {
+    event: Option<String>,
+    message: Option<String>,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl JsonlVisitor {
+    fn new() -> Self {
+        Self {
+            event: None,
+            message: None,
+            fields: serde_json::Map::new(),
+        }
+    }
+
+    fn insert(&mut self, name: &str, value: serde_json::Value) {
+        match name {
+            "event" => {
+                self.event = Some(match value {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                });
+            }
+            "message" => {
+                self.message = Some(match value {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                });
+            }
+            _ => {
+                self.fields.insert(name.to_owned(), value);
+            }
+        }
+    }
+}
+
+impl Visit for JsonlVisitor {
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.insert(field.name(), serde_json::Value::from(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.insert(field.name(), serde_json::Value::from(value));
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        let json = serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null);
+        self.insert(field.name(), json);
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.insert(field.name(), serde_json::Value::Bool(value));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.insert(field.name(), serde_json::Value::String(value.to_owned()));
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.insert(field.name(), serde_json::Value::String(value.to_string()));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std_fmt::Debug) {
+        self.insert(field.name(), serde_json::Value::String(format!("{value:?}")));
+    }
+}
+
+impl<S, W> Layer<S> for JsonlLayer<W>
+where
+    S: Subscriber,
+    W: for<'a> fmt::MakeWriter<'a> + 'static,
+{
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let mut visitor = JsonlVisitor::new();
+        event.record(&mut visitor);
+        let now = chrono::Utc::now();
+        let meta = event.metadata();
+        let thread = std::thread::current();
+        let record = serde_json::json!({
+            "ts": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "ts_ms": now.timestamp_millis(),
+            "level": meta.level().as_str(),
+            "target": meta.target(),
+            "thread": thread.name().unwrap_or(""),
+            "event": visitor.event.unwrap_or_default(),
+            "message": visitor.message.unwrap_or_default(),
+            "fields": visitor.fields,
+        });
+        if let Ok(mut line) = serde_json::to_vec(&record) {
+            line.push(b'\n');
+            let mut out = self.writer.make_writer();
+            let _ = out.write_all(&line);
+        }
+    }
+}
 
 pub fn log_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(LOG_DIR)
@@ -290,40 +422,60 @@ pub fn targets(level: LevelFilter) -> Targets {
 }
 
 /// A subscriber that is not installed yet, with its level handle and writer
-/// guard. Tests install it with `tracing::subscriber::with_default`.
+/// guards. Tests install it with `tracing::subscriber::with_default`.
 pub struct Built<S> {
     pub subscriber: S,
     pub filter: FilterHandle,
-    /// Dropping it flushes buffered lines and stops the writer thread.
-    pub guard: Option<WorkerGuard>,
+    /// Dropping it flushes buffered lines and stops the writer threads.
+    pub guard: Option<LogGuards>,
     pub file_error: Option<io::Error>,
 }
 
-/// Builds the subscriber: rolling files in `log_dir` (if given), stderr if
-/// `stderr` is set or the files cannot be opened.
+/// Builds the subscriber: rolling `.log` and `.jsonl` files in `log_dir` (if
+/// given), stderr if `stderr` is set or the files cannot be opened.
 pub fn build(
     log_dir: Option<&Path>,
     level: LevelFilter,
     stderr: bool,
 ) -> Built<impl Subscriber + Send + Sync + 'static> {
     let (filter, handle) = reload::Layer::new(targets(level));
-    let (writer, guard, file_error) = match log_dir.map(file_writer).transpose() {
-        Ok(Some((writer, guard))) => (Some(writer), Some(guard), None),
-        Ok(None) => (None, None, None),
-        Err(e) => (None, None, Some(e)),
+    let mut file_error = None;
+    let (text_writer, text_guard) = match log_dir.map(|dir| file_writer(dir, FILE_SUFFIX, "quicker-log")).transpose() {
+        Ok(Some((writer, guard))) => (Some(writer), Some(guard)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            file_error = Some(e);
+            (None, None)
+        }
     };
-    let file = writer.map(|writer| {
+    let (jsonl_writer, jsonl_guard) = match log_dir.map(|dir| file_writer(dir, JSONL_SUFFIX, "quicker-jsonl")).transpose() {
+        Ok(Some((writer, guard))) => (Some(writer), Some(guard)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            if file_error.is_none() {
+                file_error = Some(e);
+            }
+            (None, None)
+        }
+    };
+    let file = text_writer.map(|writer| {
         fmt::layer()
             .with_ansi(false)
             .with_thread_names(true)
             .with_writer(writer)
     });
+    let jsonl = jsonl_writer.map(JsonlLayer::new);
     let stderr = (stderr || file_error.is_some())
         .then(|| fmt::layer().with_thread_names(true).with_writer(io::stderr));
+    let guard = (text_guard.is_some() || jsonl_guard.is_some()).then_some(LogGuards {
+        _text: text_guard,
+        _jsonl: jsonl_guard,
+    });
     Built {
         subscriber: tracing_subscriber::registry()
             .with(filter)
             .with(file)
+            .with(jsonl)
             .with(stderr),
         filter: handle,
         guard,
@@ -331,17 +483,17 @@ pub fn build(
     }
 }
 
-fn file_writer(dir: &Path) -> io::Result<(NonBlocking, WorkerGuard)> {
+fn file_writer(dir: &Path, suffix: &str, thread_name: &str) -> io::Result<(NonBlocking, WorkerGuard)> {
     std::fs::create_dir_all(dir)?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix(FILE_PREFIX)
-        .filename_suffix(FILE_SUFFIX)
+        .filename_suffix(suffix)
         .max_log_files(MAX_LOG_FILES)
         .build(dir)
         .map_err(io::Error::other)?;
     Ok(NonBlockingBuilder::default()
-        .thread_name("quicker-log")
+        .thread_name(thread_name)
         .finish(appender))
 }
 
@@ -409,11 +561,26 @@ pub mod test_support {
         build(Some(log_dir), level, false)
     }
 
-    /// Everything written to the log files in `log_dir`, oldest file first.
+    /// Everything written to `.log` files in `log_dir`, oldest file first.
     pub fn read_logs(log_dir: &Path) -> String {
+        read_with_suffix(log_dir, FILE_SUFFIX)
+    }
+
+    /// Everything written to `.jsonl` files in `log_dir`, oldest file first.
+    pub fn read_jsonl_logs(log_dir: &Path) -> String {
+        read_with_suffix(log_dir, JSONL_SUFFIX)
+    }
+
+    fn read_with_suffix(log_dir: &Path, suffix: &str) -> String {
+        let dot_suffix = format!(".{suffix}");
         let mut files: Vec<_> = std::fs::read_dir(log_dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(&dot_suffix))
+            })
             .collect();
         files.sort();
         files
@@ -463,19 +630,37 @@ mod tests {
             tracing::debug!(event = "test.shown", "after");
         });
         drop(built.guard);
-        let names: Vec<String> = std::fs::read_dir(&dir)
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len(), 1);
-        let date = names[0]
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let jsonl_date = names[0]
+            .strip_prefix("quicktext.")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .unwrap();
+        let log_date = names[1]
             .strip_prefix("quicktext.")
             .and_then(|rest| rest.strip_suffix(".log"))
             .unwrap();
-        assert_eq!(date.len(), 10, "YYYY-MM-DD, got {date}");
+        assert_eq!(jsonl_date.len(), 10, "YYYY-MM-DD, got {jsonl_date}");
+        assert_eq!(log_date, jsonl_date);
         let log = read_logs(&dir);
         assert!(!log.contains("test.hidden"));
         assert!(log.contains("event=\"test.shown\""));
+        let jsonl = test_support::read_jsonl_logs(&dir);
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 1, "{jsonl}");
+        let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["level"], "DEBUG");
+        assert_eq!(parsed["event"], "test.shown");
+        assert_eq!(parsed["message"], "after");
+        assert!(parsed["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
+        assert!(parsed["ts_ms"].is_i64());
+        assert!(parsed["target"].is_string());
+        assert!(parsed["thread"].is_string());
+        assert!(parsed["fields"].is_object());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
