@@ -1,0 +1,4 @@
+1. 修复 BestEffort 剪贴板不可读格式误报内部错误并补齐错误码
+2. 增强 JSONL 日志写入、执行链路记录与诊断包打包
+3. 在设置页日志卡片增加导出日志按钮
+4. 消除 overlay.rs 的 clippy unnecessary_lazy_evaluations 告警
