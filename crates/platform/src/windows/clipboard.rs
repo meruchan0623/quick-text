@@ -610,6 +610,7 @@ pub(super) struct WinClipboard {
 impl WinClipboard {
     pub(super) fn new() -> Result<Self, String> {
         let window = unsafe {
+            SetLastError(0);
             CreateWindowExW(
                 0,
                 wide("STATIC").as_ptr(),
@@ -626,6 +627,8 @@ impl WinClipboard {
             )
         };
         if window.is_null() {
+            let os_error = unsafe { GetLastError() };
+            tracing::warn!(event = "clipboard.window_failed", os_error);
             return Err("Clipboard owner window creation failed".into());
         }
         Ok(Self { window })
@@ -668,16 +671,32 @@ impl Drop for WinStaged {
     }
 }
 /// Serialized bits of the enhanced metafile `handle`.
-unsafe fn metafile_bits(handle: HANDLE, limit: usize) -> FormatRead {
+unsafe fn metafile_bits(format: u32, handle: HANDLE, limit: usize) -> FormatRead {
+    SetLastError(0);
     let size = GetEnhMetaFileBits(handle, 0, std::ptr::null_mut());
     if size == 0 {
+        let os_error = GetLastError();
+        tracing::warn!(
+            event = "clipboard.read_failed",
+            format,
+            op = "get_enh_metafile_bits_size",
+            os_error
+        );
         return FormatRead::Unreadable;
     }
     if size as usize > limit {
         return FormatRead::TooLarge;
     }
     let mut bytes = vec![0u8; size as usize];
+    SetLastError(0);
     if GetEnhMetaFileBits(handle, size, bytes.as_mut_ptr()) != size {
+        let os_error = GetLastError();
+        tracing::warn!(
+            event = "clipboard.read_failed",
+            format,
+            op = "get_enh_metafile_bits",
+            os_error
+        );
         return FormatRead::Unreadable;
     }
     FormatRead::Data(bytes)
@@ -774,22 +793,46 @@ impl ClipboardRead for WinReader {
             // CF_ENHMETAFILE. A delay-rendered format is rendered now: this
             // blocks until the owner handles WM_RENDERFORMAT (待实测: how
             // long Windows waits for an owner that never does).
+            SetLastError(0);
             let handle = GetClipboardData(format);
             if handle.is_null() {
+                let os_error = GetLastError();
+                tracing::warn!(
+                    event = "clipboard.read_failed",
+                    format,
+                    op = "get_clipboard_data",
+                    os_error
+                );
                 return FormatRead::Missing;
             }
             if format == CF_ENHMETAFILE {
-                return metafile_bits(handle, limit);
+                return metafile_bits(format, handle, limit);
             }
+            SetLastError(0);
             let size = GlobalSize(handle);
             if size == 0 {
+                let os_error = GetLastError();
+                tracing::warn!(
+                    event = "clipboard.read_failed",
+                    format,
+                    op = "global_size",
+                    os_error
+                );
                 return FormatRead::Missing;
             }
             if size > limit {
                 return FormatRead::TooLarge;
             }
+            SetLastError(0);
             let pointer = GlobalLock(handle);
             if pointer.is_null() {
+                let os_error = GetLastError();
+                tracing::warn!(
+                    event = "clipboard.read_failed",
+                    format,
+                    op = "global_lock",
+                    os_error
+                );
                 return FormatRead::Unreadable;
             }
             let bytes = std::slice::from_raw_parts(pointer as *const u8, size).to_vec();
@@ -825,7 +868,15 @@ impl ClipboardBackend for WinClipboard {
         WinReader
     }
     fn clear(&self) -> bool {
-        unsafe { EmptyClipboard() != 0 }
+        let ok = unsafe {
+            SetLastError(0);
+            EmptyClipboard() != 0
+        };
+        if !ok {
+            let os_error = unsafe { GetLastError() };
+            tracing::warn!(event = "clipboard.clear_failed", os_error);
+        }
+        ok
     }
     fn stage_format(&self, format: u32, bytes: &[u8]) -> Result<(WinStaged, Vec<u8>), String> {
         if format != CF_ENHMETAFILE {
@@ -835,15 +886,23 @@ impl ClipboardBackend for WinClipboard {
         // CopyEnhMetaFile(h, NULL) of the original), reported as its bits.
         unsafe {
             let size = u32::try_from(bytes.len()).map_err(|_| "Clipboard metafile too large")?;
+            SetLastError(0);
             let handle = SetEnhMetaFileBits(size, bytes.as_ptr());
             if handle.is_null() {
+                let os_error = GetLastError();
+                tracing::warn!(
+                    event = "clipboard.stage_failed",
+                    op = "set_enh_metafile_bits",
+                    bytes_len = bytes.len(),
+                    os_error
+                );
                 return Err("Clipboard metafile allocation failed".into());
             }
             let staged = WinStaged {
                 handle,
                 metafile: true,
             };
-            match metafile_bits(handle, usize::MAX) {
+            match metafile_bits(format, handle, usize::MAX) {
                 FormatRead::Data(reported) => Ok((staged, reported)),
                 _ => Err("Clipboard metafile allocation failed".into()),
             }
@@ -881,16 +940,32 @@ impl ClipboardBackend for WinClipboard {
     }
     fn stage(&self, bytes: &[u8]) -> Result<(WinStaged, Vec<u8>), String> {
         unsafe {
+            SetLastError(0);
             let handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
             if handle.is_null() {
+                let os_error = GetLastError();
+                tracing::warn!(
+                    event = "clipboard.stage_failed",
+                    op = "global_alloc",
+                    bytes_len = bytes.len(),
+                    os_error
+                );
                 return Err("Clipboard allocation failed".into());
             }
             let staged = WinStaged {
                 handle,
                 metafile: false,
             };
+            SetLastError(0);
             let pointer = GlobalLock(handle);
             if pointer.is_null() {
+                let os_error = GetLastError();
+                tracing::warn!(
+                    event = "clipboard.stage_failed",
+                    op = "global_lock",
+                    bytes_len = bytes.len(),
+                    os_error
+                );
                 return Err("Clipboard allocation lock failed".into());
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
@@ -903,7 +978,10 @@ impl ClipboardBackend for WinClipboard {
     fn set(&self, format: u32, staged: WinStaged) -> bool {
         unsafe {
             let (handle, metafile) = staged.into_raw();
+            SetLastError(0);
             if SetClipboardData(format, handle).is_null() {
+                let os_error = GetLastError();
+                tracing::warn!(event = "clipboard.write_failed", format, os_error);
                 free_staged(handle, metafile);
                 return false;
             }
@@ -1033,10 +1111,30 @@ fn refusal(too_large: bool) -> LeaseError {
         )
     }
 }
+fn is_registered_format(format: u32) -> bool {
+    (0xC000..=0xFFFF).contains(&format)
+}
+
+/// Copyable source formats from [`SYNTHESIZED`] that can regenerate `format`
+/// when restored.
+fn synthesized_sources(format: u32) -> &'static [u32] {
+    match format {
+        CF_TEXT => &[CF_UNICODETEXT, CF_OEMTEXT],
+        CF_OEMTEXT => &[CF_UNICODETEXT, CF_TEXT],
+        CF_UNICODETEXT => &[CF_TEXT, CF_OEMTEXT],
+        CF_LOCALE => &[CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT],
+        CF_DIB => &[CF_DIBV5],
+        CF_DIBV5 => &[CF_DIB],
+        _ => &[],
+    }
+}
+
 /// Locked, on the backup worker: classifies and reads every format under
 /// `policy`, checking the section's time after every read. BestEffort may
-/// skip only the format table's skips and formats over `MAX_FORMAT_BYTES`;
-/// any failed read refuses under every policy.
+/// skip only the format table's skips, formats over `MAX_FORMAT_BYTES`,
+/// unreadable registered formats (`0xC000..=0xFFFF`), and missing standard
+/// formats whose copyable source is also backed up; any other failed read
+/// refuses.
 fn take_backup<R: ClipboardRead>(
     reader: &R,
     policy: RestorePolicy,
@@ -1046,6 +1144,7 @@ fn take_backup<R: ClipboardRead>(
     let mut data = vec![];
     let mut skipped = vec![];
     let mut covered = vec![];
+    let mut missing_derived: Vec<(u32, &'static [u32])> = vec![];
     let mut too_large = false;
     for &format in &formats {
         match handling(format, policy) {
@@ -1074,7 +1173,43 @@ fn take_backup<R: ClipboardRead>(
                     // GetClipboardData returned nothing for an enumerated
                     // format, or its memory could not be read.
                     FormatRead::Missing | FormatRead::Unreadable => {
-                        tracing::warn!(event = "clipboard.unreadable", format);
+                        let read_kind = match read {
+                            FormatRead::Missing => "missing",
+                            FormatRead::Unreadable => "unreadable",
+                            _ => "unknown",
+                        };
+                        if policy == RestorePolicy::BestEffort {
+                            if is_registered_format(format) {
+                                tracing::warn!(
+                                    event = "clipboard.unreadable",
+                                    format,
+                                    kind = read_kind,
+                                    skipped = true
+                                );
+                                skipped.push(format);
+                                continue;
+                            }
+                            if matches!(read, FormatRead::Missing) {
+                                let sources = synthesized_sources(format);
+                                if !sources.is_empty() {
+                                    tracing::warn!(
+                                        event = "clipboard.unreadable",
+                                        format,
+                                        kind = read_kind,
+                                        skipped = true
+                                    );
+                                    missing_derived.push((format, sources));
+                                    skipped.push(format);
+                                    continue;
+                                }
+                            }
+                        }
+                        tracing::warn!(
+                            event = "clipboard.unreadable",
+                            format,
+                            kind = read_kind,
+                            skipped = false
+                        );
                         return Err(LeaseError::new(
                             ReasonCode::Internal,
                             format!(
@@ -1092,6 +1227,21 @@ fn take_backup<R: ClipboardRead>(
         }
     }
     let restored = |sources: &[u32]| data.iter().any(|(format, _)| sources.contains(format));
+    if let Some((format, _)) = missing_derived
+        .iter()
+        .find(|(_, sources)| !restored(sources))
+    {
+        tracing::warn!(
+            event = "clipboard.unreadable",
+            format = *format,
+            kind = "missing",
+            skipped = false
+        );
+        return Err(LeaseError::new(
+            ReasonCode::Internal,
+            format!("Clipboard format {format:#x} could not be read; trigger preserved"),
+        ));
+    }
     let uncovered: Vec<u32> = covered
         .iter()
         .filter(|(_, sources)| !restored(sources))
@@ -1155,7 +1305,7 @@ fn check_payload<R: ClipboardRead>(
             "Clipboard formats changed externally; clipboard preserved",
         ));
     }
-    check_bytes(reader, expected, expired)?;
+    check_bytes(reader, expected, "payload", expired)?;
     Ok(formats)
 }
 /// Locked: every format in `expected` holds exactly its bytes; `expired` is
@@ -1163,6 +1313,7 @@ fn check_payload<R: ClipboardRead>(
 fn check_bytes<R: ClipboardRead>(
     reader: &R,
     expected: &[(u32, Vec<u8>)],
+    phase: &'static str,
     expired: impl Fn() -> bool,
 ) -> Result<(), LeaseError> {
     for (format, bytes) in expected {
@@ -1171,7 +1322,15 @@ fn check_bytes<R: ClipboardRead>(
             return Err(overrun());
         }
         match read {
-            FormatRead::Unreadable => return Err(unverifiable()),
+            FormatRead::Unreadable => {
+                tracing::warn!(
+                    event = "clipboard.unverifiable",
+                    format = *format,
+                    phase,
+                    kind = "unreadable"
+                );
+                return Err(unverifiable());
+            }
             FormatRead::Data(current) if current == *bytes => {}
             _ => {
                 return Err(changed(
@@ -1199,7 +1358,7 @@ fn check_owned<R: ClipboardRead>(
         Some(baseline) => {
             let matches = |formats: &[u32]| formats_match(formats, &baseline.formats, owned);
             check_payload(reader, owner, owned, matches, || false)?;
-            check_bytes(reader, &baseline.derived, || false)?;
+            check_bytes(reader, &baseline.derived, "derived", || false)?;
             None
         }
         None => {
@@ -1215,7 +1374,21 @@ fn check_owned<R: ClipboardRead>(
                 // that cannot be read leaves nothing to hold a restore to.
                 match reader.read_format(format, MAX_FORMAT_BYTES) {
                     FormatRead::Data(bytes) => derived.push((format, bytes)),
-                    _ => return Err(unverifiable()),
+                    other => {
+                        let kind = match other {
+                            FormatRead::Missing => "missing",
+                            FormatRead::TooLarge => "too_large",
+                            FormatRead::Unreadable => "unreadable",
+                            FormatRead::Data(_) => unreachable!(),
+                        };
+                        tracing::warn!(
+                            event = "clipboard.unverifiable",
+                            format,
+                            phase = "derived",
+                            kind
+                        );
+                        return Err(unverifiable());
+                    }
                 }
             }
             Some(Baseline { formats, derived })
@@ -2242,18 +2415,49 @@ mod tests {
     }
     #[test]
     fn unreadable_format_refuses_under_every_policy() {
-        // An enumerated format that renders no data (GetClipboardData NULL).
+        // An enumerated registered format that renders no data (GetClipboardData NULL):
+        // Full refuses with Internal; BestEffort skips it while other formats are backed up.
         let mut original = text("original");
         original.push((0xC123, vec![]));
         let clipboard = MockClipboard::new(7, original.clone());
-        for policy in [RestorePolicy::Full, RestorePolicy::BestEffort] {
-            let error = refused(open_with(&clipboard, policy));
-            assert_eq!(error.reason, ReasonCode::Internal, "{policy:?}");
-            assert_eq!(
-                error.message,
-                "Clipboard format 0xc123 could not be read; trigger preserved"
-            );
-        }
+        let error = refused(open_with(&clipboard, RestorePolicy::Full));
+        assert_eq!(error.reason, ReasonCode::Internal);
+        assert_eq!(
+            error.message,
+            "Clipboard format 0xc123 could not be read; trigger preserved"
+        );
+        let lease = open_with(&clipboard, RestorePolicy::BestEffort).unwrap();
+        assert_eq!(lease.skipped_formats(), &[0xC123]);
+        paste_and_restore(lease, &clipboard);
+        assert_eq!(clipboard.content(), text("original"));
+
+        // An unreadable registered format alone leaves nothing to restore: BestEffort refuses.
+        let only_bad = vec![(0xC123, vec![])];
+        let clipboard = MockClipboard::new(7, only_bad.clone());
+        let error = refused(open_with(&clipboard, RestorePolicy::BestEffort));
+        assert_eq!(error.reason, ReasonCode::ClipboardFormatSkipped);
+        assert_eq!(error.formats, vec![0xC123]);
+        assert_eq!(clipboard.clears(), 0);
+        assert_eq!(clipboard.content(), only_bad);
+
+        // A missing derived standard format is skipped under BestEffort only when a copyable
+        // source format is also backed up.
+        let dib = vec![(CF_DIB, vec![40, 0, 0, 0, 1, 2])];
+        let mut with_missing_dibv5 = dib.clone();
+        with_missing_dibv5.push((CF_DIBV5, vec![]));
+        let clipboard = MockClipboard::new(7, with_missing_dibv5);
+        let lease = open_with(&clipboard, RestorePolicy::BestEffort).unwrap();
+        assert_eq!(lease.skipped_formats(), &[CF_DIBV5]);
+        paste_and_restore(lease, &clipboard);
+        assert_eq!(clipboard.content(), dib);
+
+        let only_missing_dibv5 = vec![(CF_DIBV5, vec![])];
+        let clipboard = MockClipboard::new(7, only_missing_dibv5);
+        assert_eq!(
+            refusal_of(open_with(&clipboard, RestorePolicy::BestEffort)),
+            ReasonCode::Internal
+        );
+
         // Data that cannot be locked, including a text format under TextOnly.
         let clipboard = MockClipboard::new(7, text("original"));
         clipboard.fail_read(CF_UNICODETEXT);
@@ -2371,8 +2575,12 @@ mod tests {
         // Failures that are not refusals carry no formats.
         let unreadable = with_text(&[(0xC123, vec![])]);
         assert_eq!(
-            formats_of(unreadable, BestEffort, None),
+            formats_of(unreadable, Full, None),
             (ReasonCode::Internal, vec![])
+        );
+        assert_eq!(
+            formats_of(vec![(0xC123, vec![])], BestEffort, None),
+            (ReasonCode::ClipboardFormatSkipped, vec![0xC123])
         );
         let clipboard = MockClipboard::new(7, text("original"));
         clipboard.set_busy(OPEN_ATTEMPTS);
