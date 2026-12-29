@@ -911,7 +911,9 @@ mod tests {
         }
         fs::write(
             logs.join("quicktext.2026-10-22.jsonl"),
-            r#"{"event":"execution.finished","path":"C:\\Users\\alice\\AppData\\Roaming"}"#.to_owned() + "\n",
+            r#"{"event":"execution.finished","path":"C:\\Users\\alice\\AppData\\Roaming"}"#
+                .to_owned()
+                + "\n",
         )
         .unwrap();
         fs::write(logs.join("unrelated.txt"), SENTINEL).unwrap();
@@ -1113,10 +1115,21 @@ mod tests {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(text_logs.matches("app.panic").count(), 2, "{text_logs}");
-        assert_eq!(text_logs.matches("frontend.error").count(), 1, "{text_logs}");
-        assert!(text_logs.contains(r#"stack=["D3f9Kq_x.js:3:4"]"#), "{text_logs}");
+        assert_eq!(
+            text_logs.matches("frontend.error").count(),
+            1,
+            "{text_logs}"
+        );
+        assert!(
+            text_logs.contains(r#"stack=["D3f9Kq_x.js:3:4"]"#),
+            "{text_logs}"
+        );
         assert_eq!(jsonl_logs.matches("app.panic").count(), 2, "{jsonl_logs}");
-        assert_eq!(jsonl_logs.matches("frontend.error").count(), 1, "{jsonl_logs}");
+        assert_eq!(
+            jsonl_logs.matches("frontend.error").count(),
+            1,
+            "{jsonl_logs}"
+        );
         for line in jsonl_logs.lines() {
             let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
             assert!(parsed["event"].is_string(), "{line}");

@@ -376,7 +376,10 @@ impl Visit for JsonlVisitor {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std_fmt::Debug) {
-        self.insert(field.name(), serde_json::Value::String(format!("{value:?}")));
+        self.insert(
+            field.name(),
+            serde_json::Value::String(format!("{value:?}")),
+        );
     }
 }
 
@@ -440,7 +443,10 @@ pub fn build(
 ) -> Built<impl Subscriber + Send + Sync + 'static> {
     let (filter, handle) = reload::Layer::new(targets(level));
     let mut file_error = None;
-    let (text_writer, text_guard) = match log_dir.map(|dir| file_writer(dir, FILE_SUFFIX, "quicker-log")).transpose() {
+    let (text_writer, text_guard) = match log_dir
+        .map(|dir| file_writer(dir, FILE_SUFFIX, "quicker-log"))
+        .transpose()
+    {
         Ok(Some((writer, guard))) => (Some(writer), Some(guard)),
         Ok(None) => (None, None),
         Err(e) => {
@@ -448,7 +454,10 @@ pub fn build(
             (None, None)
         }
     };
-    let (jsonl_writer, jsonl_guard) = match log_dir.map(|dir| file_writer(dir, JSONL_SUFFIX, "quicker-jsonl")).transpose() {
+    let (jsonl_writer, jsonl_guard) = match log_dir
+        .map(|dir| file_writer(dir, JSONL_SUFFIX, "quicker-jsonl"))
+        .transpose()
+    {
         Ok(Some((writer, guard))) => (Some(writer), Some(guard)),
         Ok(None) => (None, None),
         Err(e) => {
@@ -483,7 +492,11 @@ pub fn build(
     }
 }
 
-fn file_writer(dir: &Path, suffix: &str, thread_name: &str) -> io::Result<(NonBlocking, WorkerGuard)> {
+fn file_writer(
+    dir: &Path,
+    suffix: &str,
+    thread_name: &str,
+) -> io::Result<(NonBlocking, WorkerGuard)> {
     std::fs::create_dir_all(dir)?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
